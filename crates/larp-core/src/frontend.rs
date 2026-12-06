@@ -18,7 +18,16 @@ const OPENING_MS: u64 = 1500;
 /// (the log of 2026-12-05).
 const BETWEEN_SCREENS_MS: u64 = 2500;
 
+/// The shortest use of the menu table that counts afterwards: at the
+/// start the title's actions say "tab menu" for 30 ms, and the HUD, which
+/// loads the icon movie just then and keeps it, got the menu keys (the log
+/// of 2026-12-06: its prompts showed Tab for E).
+const SHORTEST_MENU_MS: u64 = 250;
+
 static MENU_KEYS: AtomicBool = AtomicBool::new(false);
+/// When the menu table last came into use, in ms from [`start`]; 0: long
+/// ago.
+static MENU_ON_MS: AtomicU64 = AtomicU64::new(0);
 /// When the menu table was last in use, in ms from [`start`]; 0: never.
 static MENU_KEYS_MS: AtomicU64 = AtomicU64::new(0);
 static OPENER_HELD: AtomicBool = AtomicBool::new(false);
@@ -37,8 +46,15 @@ fn now_ms() -> u64 {
 
 /// The menu keys' table is in use now (`game_context::tab_menu()`).
 pub fn set_menu_keys(on: bool) {
-    if MENU_KEYS.swap(on, Ordering::Relaxed) && !on {
-        MENU_KEYS_MS.store(now_ms(), Ordering::Relaxed);
+    let was = MENU_KEYS.swap(on, Ordering::Relaxed);
+    if on && !was {
+        MENU_ON_MS.store(now_ms(), Ordering::Relaxed);
+    } else if was && !on {
+        let now = now_ms();
+        let on_at = MENU_ON_MS.load(Ordering::Relaxed);
+        if on_at == 0 || now.saturating_sub(on_at) >= SHORTEST_MENU_MS {
+            MENU_KEYS_MS.store(now, Ordering::Relaxed);
+        }
     }
 }
 
@@ -81,8 +97,13 @@ mod tests {
     #[test]
     fn the_menu_table_counts_while_in_use_and_the_opener_once_pressed() {
         assert!(!shows_menu_keys());
+        // A blip of the menu table does not count once it is over.
         set_menu_keys(true);
         assert!(shows_menu_keys());
+        set_menu_keys(false);
+        assert!(!shows_menu_keys());
+        set_menu_keys(true);
+        MENU_ON_MS.store(0, Ordering::Relaxed);
         set_menu_keys(false);
         // Between two screens of the frontend.
         assert!(shows_menu_keys());
