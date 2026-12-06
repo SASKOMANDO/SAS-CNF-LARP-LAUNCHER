@@ -1,124 +1,303 @@
-# larp (Community Enhanced Fork)
+<p align="center">
+  <img src="apps/sas-launcher/assets/logo.png" alt="SAS" width="220" />
+</p>
 
-A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
-compatibility layer that runs an Xbox Series title natively on Windows from
-files the user supplies.
+<h1 align="center">SAS CNF LARP LAUNCHER</h1>
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's
-developer or publisher.
+<p align="center">
+  A fork of <a href="https://github.com/iceboerg00/larp-amd">larp-amd</a> that adds
+  <b>PC-style keyboard &amp; mouse play</b>, a <b>full launcher</b> for every option of the package and
+  the game, and the <b>Menyoo trainer</b>. One ready-to-run zip: unpack, open
+  <code>sas-launcher.exe</code>, play.
+</p>
+
+<p align="center">
+  <a href="../../releases/latest"><b>⬇ Download the latest release</b></a> ·
+  <a href="#installation">Install</a> ·
+  <a href="#whats-new">What's new</a> ·
+  <a href="#controls">Controls</a> ·
+  <a href="#building-from-source">Build from source</a> ·
+  <a href="#türkçe">Türkçe</a>
+</p>
+
+> **Legal notice:** This repository and its releases contain **no game files, proprietary code,
+> encryption keys, game assets or DRM circumvention tools**. You need your own lawfully obtained
+> copy of the game. This is an independent, non-commercial project. It is not affiliated with,
+> endorsed by or sponsored by any console maker, game developer or publisher. All trademarks
+> belong to their owners.
+
+<p align="center">
+  <img src=".github/assets/sas/play.png" alt="SAS Launcher: the PLAY tab" width="860" />
+</p>
 
 ---
 
-## Documentation Hub
+## Contents
 
-| Guide | What It Covers |
-|---|---|
-| **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Required `Larp\` folder structure, `nv-profile`, VRAM presets (`series-s` vs `series-x`), laptop iGPU fix, save transfers, AmericasLauncher |
-| **[Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)** | Instant fixes for `-2005270523`, `-1073741819` (AMD), `-1073740791` (`WaterTarget`), `-2147483645` (`+0x3e42541`, `+0x247af2d`, etc.) |
-| **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC GTA keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
-| **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
-| **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch |
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [What's new](#whats-new)
+  - [Keyboard & mouse](#keyboard--mouse)
+  - [Your keys in the game's own prompts](#your-keys-in-the-games-own-prompts)
+  - [SAS Launcher](#sas-launcher)
+  - [Menyoo trainer and teleport](#menyoo-trainer-and-teleport)
+  - [Other changes](#other-changes)
+- [Controls](#controls)
+- [Building from source](#building-from-source)
+- [Troubleshooting](#troubleshooting)
+- [Credits](#credits) · [License](#license)
+- [Türkçe](#türkçe)
 
 ---
 
-## Original Stock Source vs. Enhanced Fork
+## Requirements
 
-Both the **untouched original `larp` release (`1c2a608`)** and our **Community Enhanced Fork** are preserved in this repository:
+- Nothing else to download: the release zip is the whole larp-amd-fix 4.3 test 1 package
+  with everything of this fork in it.
+- Your own copy of the game: the Xbox Series build, with `game_scarlett_master.exe` and its data
+  files.
+- Windows 10 or 11 (x64) and a Direct3D 12 GPU as larp-amd needs. larp-amd's main target is
+  AMD Radeon (RDNA 2, 3 and 4).
+- A keyboard and mouse. A controller still works.
 
-| Version | Branch / Release | Direct Source ZIP |
+## Installation
+
+1. Download **`SAS-CNF-LARP-LAUNCHER-1.0.zip`** from the [Releases page](../../releases/latest).
+2. Unpack it anywhere, in a folder of its own (not inside `Program Files`).
+3. Start **`sas-launcher.exe`**.
+4. First start only: press **SET GAME FOLDER** and pick the game's folder (the one with
+   `game_scarlett_master.exe`).
+5. Press **LAUNCH** (or Enter). The first start translates the shaders; a counter at the top of
+   the window shows it (on AMD 20 to 30 minutes, once). The keys and the mouse work once it is
+   done.
+
+**NVIDIA cards:** set the shader heap once, from PowerShell started as administrator:
+
+```powershell
+& "C:\path\to\SAS-CNF-LARP-LAUNCHER-1.0\bin\larp.exe" nv-profile --mb 2048
+```
+
+(`--mb 1024` for 8 GB cards.) `series-x.cmd` and `series-s.cmd` still start the game without the
+launcher; larp's own notes are in `README-larp.txt` in the zip.
+
+The launcher saves every change at once. The game reads `options.ini` and `settings.ini` at its
+next start. Key changes reach a running game within a second.
+
+**Updating:** unpack the new zip into a new folder and move `data\` (saves, settings),
+`cache\` and `game-dir.txt` over. **Uninstalling:** delete the folder.
+
+---
+
+## What's new
+
+Everything below is on top of larp-amd. All of larp-amd's own features are kept.
+
+### Keyboard & mouse
+
+A complete PC control layer, built on the game's own controller layout so that every action of
+the game keeps working. It is the default; *Settings → Keyboard, mouse & mods → Keyboard & mouse
+support* switches between **SAS (recommended)**, **Darner** (the package's other layer, keys from
+`bindings.ini`) and **Off** (a controller only).
+
+- **A key table for each situation:** on foot, cars, motorcycles, bicycles, aircraft
+  (helicopters and planes), construction and utility vehicles, boats, and menus with tabs. The
+  table is picked automatically from what the game itself reports (its live input actions and
+  the vehicle's class).
+- **Every key can be changed** in the launcher's **CONTROLS** tab: up to three keys or mouse
+  buttons for each action, saved in `%LOCALAPPDATA%\sas\controls.ini`.
+- **Direct mouse camera:** the mouse turns the game's camera itself, with no stick dead zone,
+  acceleration curve or snapping back.
+- **Separate sensitivities** for looking, aiming, sniper scopes, vehicles and minigames. `[` and
+  `]` change the camera sensitivity in game.
+- **Vehicles:**
+  - W / S drive, A / D steer, Space is the handbrake.
+  - Alt / Ctrl lean: wheelies on motorcycles, an excavator's arm.
+  - Shift is the horn, H the headlights.
+  - The left mouse button shoots the vehicle's weapons; hold **Tab** and use the mouse buttons to
+    step through them.
+- **Bicycles:** Shift pedals, Space jumps, H rings the bell.
+- **Aircraft:** W / S throttle, A / D and the number pad steer, Space fires. Hold the mouse
+  flight key (the left mouse button by default) and the mouse flies the aircraft.
+- **Radio:** the left arrow opens it, Q / E change the station, and up / down move between its
+  tabs.
+- **Weapon wheel** (hold Tab): E switches between Weapons and Items, Q uses adrenaline on foot,
+  and the mouse picks.
+- **Map:** the mouse pans and the wheel zooms. **Pause menu** and **shops with tabs** (the tattoo
+  shop): Q / E step through the tabs.
+- **Special ability:** **Caps Lock** (the controller's L3 + R3). Shift + C works too.
+- **Walking:** N switches walking on and off; Right Alt walks while held.
+- **F2** locks or frees the mouse cursor.
+
+### Your keys in the game's own prompts
+
+The game's button prompts show **your keyboard keys and mouse buttons** instead of controller
+buttons: in the HUD, the phone, menus with tabs, shops, the radio and the weapon wheel. Change a
+key in the CONTROLS tab and the prompt changes with it (after the next start of the game).
+
+### SAS Launcher
+
+One window for the whole package. The changes are saved at once.
+
+<p align="center">
+  <img src=".github/assets/sas/settings-graphics.png" alt="Settings: Graphics" width="49%" />
+  <img src=".github/assets/sas/controls.png" alt="Controls: on foot" width="49%" />
+</p>
+
+- **PLAY:** shows the console (Xbox Series X or S, a click to switch), display, upscaling and
+  keyboard & mouse at a glance. Then **LAUNCH**.
+- **SETTINGS**, in seven pages. Each option says what it does, and each page has a
+  **RESET SETTINGS** button that puts it back to the launcher's defaults.
+  - **Display:** resolution, borderless fullscreen, frame-rate cap and language.
+  - **Upscaling & frames:** the upscaler, frame generation and their versions.
+  - **Graphics** and **Graphics (advanced):** every picture option of the in-game F10 menu, so the
+    game can be set up before it starts.
+  - **Performance:** memory, streaming and the shader compile options.
+  - **AMD fixes & debug:** larp-amd's AMD workarounds and diagnostics.
+  - **Keyboard, mouse & mods:** the keyboard & mouse layer, Menyoo on / off, and folder shortcuts.
+- **CONTROLS:** the key tables for every situation, the mouse page (sensitivities, invert, mouse
+  flight) and a list of all the extra keys.
+
+<p align="center">
+  <img src=".github/assets/sas/settings-kbm.png" alt="Settings: Keyboard, mouse & mods" width="70%" />
+</p>
+
+### Menyoo trainer and teleport
+
+- **[Menyoo DX12](https://github.com/joeplenty/menyoo-dx12) 3.1.2** by joeplenty is bundled,
+  unmodified. Press **F7** in game for the player, vehicles, world, weapons and teleport menus.
+  The launcher switches it on and off.
+- **F6** teleports you to the map waypoint.
+
+### Other changes
+
+- **V** switches the first-person view.
+- **AMD Anti-Lag 2** is a setting of its own, off by default (*Settings → Display*).
+- The swap chain has three buffers by default (`swap_buffers` in `options.ini`).
+- The F9 performance panel shows frame generation's own frame rate in its headline.
+
+---
+
+## Controls
+
+The default keys. Any of them can be changed in **Launcher → CONTROLS**.
+
+| Key | On foot | In a vehicle |
 |---|---|---|
-| **Enhanced Fork (Recommended)** | [`main`](https://github.com/gamingwithhomie/larp/tree/main) / [**Latest Release**](https://github.com/gamingwithhomie/larp/releases/latest) | [Download Enhanced Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/heads/main.zip) |
-| **Original Stock `larp` (`1c2a608`)** | [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) / [`v1c2a608-stock-original`](https://github.com/gamingwithhomie/larp/releases/tag/v1c2a608-stock-original) | [Download Stock Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/tags/v1c2a608-stock-original.zip) |
+| W A S D | Move | W gas, S brake / reverse, A D steer |
+| Mouse | Look | Look |
+| Left mouse / F | Shoot / attack (F: grab) | Shoot (weapons on board) |
+| Right mouse | Aim | Aim |
+| Space / Enter | Jump / climb | Handbrake (bicycle: jump) |
+| Left Shift | Sprint | Horn (bicycle: pedal) |
+| Caps Lock | Special ability | Special ability |
+| Left Ctrl / Backspace | Crouch (Backspace: back in the phone and menus) | Ctrl: lean back |
+| Left Alt | | Lean forward |
+| E | Interact / enter vehicle | Exit vehicle |
+| R / X | Reload / melee | |
+| Q | Take cover | Shoot |
+| H | | Headlights (bicycle: bell) |
+| Tab (hold) | Weapon wheel (E: Weapons / Items, Q: adrenaline) | Weapons (the mouse buttons step) |
+| T / Up | Phone | Phone |
+| Z / Down | Objective / minimap | Objective / minimap |
+| Left arrow | Weapon wheel left | Radio (Q / E station, up / down tabs) |
+| Right arrow | Partner menu / talk | |
+| C / middle mouse | Look behind / camera | Look behind / camera |
+| M | Map (the mouse pans, the wheel zooms) | Map |
+| Esc / P | Pause menu (Q / E tabs) | Pause menu |
+| N / Right Alt | Walk (switch / hold) | |
+| V | First-person view | First-person view |
 
----
-
-## 5-Step Quick Start
-
-> **Important:** Do **not** run `larp.exe` in an empty folder! You need the full Larp runtime folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\dlss\`, `bin\fsr\`, `bin\shader-replace\`), then replace **`Larp\bin\larp.exe`** with the binary from [**Releases**](https://github.com/gamingwithhomie/larp/releases/latest).
-
-1. **Extract base Larp package** and replace `Larp\bin\larp.exe` with the latest Enhanced `larp.exe`.
-2. **Run `configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
-3. **NVIDIA GPUs — Set Shader Heap once** (open **Windows PowerShell as Administrator** and paste one line):
-   ```powershell
-   & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048
-   ```
-   *(Use `--mb 1024` for 8 GB VRAM cards; no NVIDIA Profile Inspector needed!)*
-4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `Larp\bin\larp.exe`, and set it to **High Performance** (your dedicated GPU).
-5. **Launch via `series-s.cmd`** (recommended for 8–12 GB VRAM) or **`series-x.cmd`** (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — keyboard, mouse, and controller input are intentionally held until compilation finishes!
-
----
-
-## Fast Self-Diagnosis (Most Common Issues)
-
-*(Full details and register/offset tables in **[docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md)**.)*
-
-| Symptom / Error | Cause & Fix |
+| Key | Anywhere |
 |---|---|
-| **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
-| **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | **AMD `amdxc64` shader compiler crash.** Replace `Larp\bin\larp.exe` with [**v2+**](https://github.com/gamingwithhomie/larp/releases/latest) AND **delete the entire `Larp\cache` folder** before launching so broken cached DXIL is rebuilt. |
-| **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, and set `stream_budget = 2000` in `options.ini`. |
-| **`exit -2147483645`** (`+0x3e42541` in `crashes.log` after title screen) | **Missing texture DB file.** Verify `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) exists — some repacks omit the `graphics\` subfolder. |
-| **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** **Fixed in [v4+](https://github.com/gamingwithhomie/larp/releases/latest)** (`2560x1440`, `1920x1080`, `1664x936`, `1280x720` now launch cleanly via legacy UI layout + 2 MiB-aligned UI pool sizing). On older builds, delete `resolution = ...` from `settings.ini`. |
-| **`Error: no replacement shaders: none of these folders exists`** | You ran `larp.exe` outside the full Larp package. Place `larp.exe` inside **`Larp\bin\`** next to `shader-replace\`, `dlss\`, and `fsr\`, and launch via `series-s.cmd` / `series-x.cmd`. |
-| **Keyboard / Mouse / Controller doesn't respond at startup** | Wait for the pipeline compilation bar at the top of the screen to finish! For DualSense/controllers, also **close Steam and DS4Windows** so they don't hijack the controller. |
-| **Where is `controls.ini`? / How to transfer Darner saves?** | `controls.ini` is optional — copy [`docs/controls.example.ini`](docs/controls.example.ini) to `Larp\controls.ini` to customize keys. For saves, copy **both** `saves\` and `storage\` into `Larp\data\7952987A\` ([guide](docs/setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp)). |
-| **Missing voice audio on phone calls** | **Fixed in [v5+](https://github.com/gamingwithhomie/larp/releases/latest)** — ported `DECODE_CONVERT_OPUS` + `CONVERT_PCM` sample-rate conversion (`xapu.dll`) and XMA2 overlap carry/resume (`acphal.dll`). Update `Larp\bin\larp.exe` to the latest release. |
+| F2 | Lock / free the mouse cursor |
+| F6 | Teleport to the map waypoint |
+| F7 | Menyoo trainer |
+| F9 | Performance panel (fps, frame generation, video memory) |
+| F10 | Layer menu: resolution, upscaler, frame generation, graphics |
+| `[` / `]` | Camera sensitivity down / up |
+| Alt + Enter | Borderless fullscreen on / off |
 
 ---
 
-## Reporting Bugs (`larp zip-logs`)
+## Building from source
 
-If you hit an issue not covered above, generate a sanitized log archive (your **Windows username is automatically stripped**):
+The same toolchain as larp-amd (the version pinned in `rust-toolchain.toml`, MSVC):
 
 ```powershell
-& "C:\path\to\Larp\bin\larp.exe" zip-logs
+git clone https://github.com/SASKOMANDO/SAS-CNF-LARP-LAUNCHER.git
+cd SAS-CNF-LARP-LAUNCHER
+cargo build --release -p larp -p sas-launcher
 ```
 
-Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x`) in **[GitHub Issues](https://github.com/gamingwithhomie/larp/issues)**.
+Copy `target\release\larp.exe` into the package's `bin\` folder, and
+`target\release\sas-launcher.exe` into the package's folder. Everything else is as larp-amd
+describes it: see [LARP-AMD-README.md](LARP-AMD-README.md) and the [docs](docs/).
+
+## Troubleshooting
+
+- **The game does not start, or larp-amd errors:** see larp-amd's
+  [troubleshooting guide](docs/troubleshooting-and-crashes.md). The exit codes are the same.
+- **Something looks wrong after changing settings:** press **RESET SETTINGS** on that page.
+- **Keys feel wrong:** *CONTROLS* → **RESET THIS TABLE**, or delete
+  `%LOCALAPPDATA%\sas\controls.ini`.
+- **Back to the package's own keyboard layer:** *Settings → Keyboard, mouse & mods* → **Darner**.
+- **Logs** are in the package's `logs\` folder (*OPEN LOGS FOLDER* in the launcher).
 
 ---
 
-## What's Added in This Fork
+## Credits
 
-Features ported from **Darner** (`GPL-3.0-or-later`) and community patches into `larp.exe`:
+- **SAS** and **[Claude](https://claude.com/claude-code)** (Anthropic): this fork was built
+  together with Claude Code. That covers the keyboard & mouse layer, the key caps, the launcher
+  and the rest of the changes listed above.
+- **[larp-amd](https://github.com/iceboerg00/larp-amd)** by iceboerg00 and its contributors, and
+  everyone it credits: **[VIctory](https://github.com/Marvisak/VIctory)** (Marvisak and
+  contributors), **[Darner](https://github.com/tyr0nsur/Darner)**, **[XCL](https://github.com/ivall/xcl)**
+  and the community forks named in [LARP-AMD-README.md](LARP-AMD-README.md). The full history of
+  the base project is kept in this repository.
+- **[Menyoo DX12](https://github.com/joeplenty/menyoo-dx12)** by joeplenty (MIT), bundled
+  unmodified in the release.
+- **Z-ROX** (GPL-3.0-or-later): its runtime is vendored in `crates/zrox-rt` and
+  `crates/zrox-layout` (see their `NOTICE` files).
+- **Portheon** (GPL-3.0-or-later): the keyboard key caps in the game's prompts.
+- **Vertex kit:** the reference for the game's input action names and the PC key layout.
 
-- **Phone Call & Voice Audio Fix (`xapu.dll` + `acphal.dll` + XMA2)** — full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate/pitch conversion, unaligned output safety, `ApuHeapGetState`, and XMA2 overlap-buffer carry/resume so in-game phone calls play cleanly.
-- **Custom Output Resolution Fix (`1440p` / `1080p` / `936p` / `720p`)** — prevents the `System Init` Frame 0 (`+0x247AF2D`) assert when setting custom output resolutions in `settings.ini` or `F10`.
+## License
 
-- **7-Language UI Localisation (`--lang` / `LARP_LANGUAGE` / `F10` Language Menu)** — English, Deutsch, Français, Polski, Türkçe, 简体中文, and 繁體中文 with automatic OS language detection and Unicode/CJK overlay rendering (PR #13).
-- **Standalone CPU DSP Reverb (`chad.dll`)** — real partitioned frequency-domain FFT convolution for room/tunnel/environment acoustic reverb instead of dry silence (PR #1).
-- **Opt-in Stutter-Free Pipeline Wait Budget (`LARP_PIPELINE_WAIT_MS=8`)** — caps per-frame graphics pipeline compilation wait so new shaders while driving don't hitch the render thread (PR #3).
-- **Full Mouse & Keyboard Support (`LARP_CONTROLS=auto|mnk|pad`)** — Raw Input (`WM_INPUT`) mouse look, LMB/RMB triggers, MMB/XButton1/XButton2, scroll-wheel cycling, sensitivity/invert options, and custom `controls.ini`.
-- **Native DualSense / DualSense Edge / DualShock 4 HID** (USB & Bluetooth) with rumble, lightbar (`LARP_DS_LIGHTBAR=RRGGBB|off`), **adaptive triggers** (`LARP_DS_TRIGGERS=1`), and trigger rumble (`LARP_DS_TRIGGER_RUMBLE=1`).
-- **PlayStation & PC Keyboard Button Prompts** (`LARP_PROMPTS=auto|playstation|keys|xbox`).
-- **Auto NVIDIA Shader Heap Fix (`larp nv-profile`)** — sets `0x001ABC0F` (`1024` or `2048` MiB) via NVAPI without NVIDIA Profile Inspector.
-- **AMD `amdxc64` Crash Fixes** — includes both the DXIL `size_view_handle` non-uniform buffer query fix and automatic skip of `cad3ecfdcdcf2a7d` on AMD GPUs (`LARP_LEAVE_OUT` also supported).
-- **MFGUnlocker Support (`LARP_MFG_UNLOCKER=1`)** — unlocks DLSS Frame Gen / Multi-Frame Gen on RTX 30-series GPUs.
-- **Built-in `mods\` DLL/ASI Loader + Z-ROX Controller Hold (`LARP_TRAINER=1`)**.
-- **Display Mode, Refresh Rate & Dark Title Bar** (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`, `LARP_DISPLAY_REFRESH=<Hz>`, `LARP_DARK_TITLE=auto|1|0`).
-- **Live Exposure / Brightness Slider (`LARP_EXPOSURE` + `F10` Menu)** (`-2.0` to `+2.0` EV live).
-- **Native HDR10 Output (`LARP_HDR=1`)** (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
-- **Startup Hardware & Driver Advisor** + **One-Click Log Packager (`larp zip-logs`)** + **DirectStorage & Preload Thread Tuning** (`LARP_DSTORAGE_WORKERS`, `LARP_DSTORAGE_STAGING_MB`, `LARP_PRELOAD_THREADS`).
-
----
-
-## Building from Source
-
-Requirements: Windows 10/11 x64, Rust (`1.98+` or latest `stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
-
-```powershell
-$env:RUSTUP_TOOLCHAIN = 'stable'
-cargo build --release -p larp
-# Then copy target\release\larp.exe into your Larp\bin\ folder!
-```
+**GPL-3.0-or-later**, as larp-amd and VIctory. See [LICENSE](LICENSE). The complete source of
+every release is in this repository. Menyoo DX12 stays under its own MIT licence
+(`licenses\` in the release zip).
 
 ---
 
-## Credits & License
+## Türkçe
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
-- **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, and Z-ROX controller hold.
-- **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
+**SAS CNF LARP LAUNCHER**, larp-amd-fix 4.3 test 1'in üzerine kurulu, hazır bir paket. Başka bir şey
+indirmene gerek yok. İçinde şunlar var:
 
-Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
+- **SAS klavye-mouse desteği:**
+  - Yaya, araba, motor, bisiklet, uçak, iş makinesi, tekne ve menüler için ayrı tuş tabloları.
+  - Oyunun kamerasını doğrudan çeviren mouse.
+  - Nişan ve dürbün hassasiyeti.
+  - Oyundaki tuş ipuçlarında senin tuşların görünür.
+  - Özel yetenek Caps Lock'ta.
+- **SAS Launcher:**
+  - Paketin ve oyunun bütün ayarları tek pencerede; F10'daki bütün grafik ayarları da var.
+  - Her sayfada RESET SETTINGS.
+  - Tuş tabloları ve hassasiyetler CONTROLS sekmesinde.
+- **Menyoo trainer** (F7) ve haritadaki işarete ışınlanma (F6).
+
+**Kurulum**
+
+1. [Releases](../../releases/latest) sayfasından **`SAS-CNF-LARP-LAUNCHER-1.0.zip`** dosyasını indir.
+2. Zip'i kendi klasörüne aç (`Program Files`'ın içine değil).
+3. **`sas-launcher.exe`**'yi çalıştır. İlk açılışta **SET GAME FOLDER** ile oyunun klasörünü
+   (`game_scarlett_master.exe`'nin olduğu yer) seç.
+4. **LAUNCH**'a bas. İlk açılışta shader'lar hazırlanır (AMD'de bir kereye mahsus 20-30 dakika).
+
+**NVIDIA kart:** yönetici PowerShell'de bir kez `bin\larp.exe nv-profile --mb 2048` çalıştır
+(8 GB kartlarda `--mb 1024`).
+
+Oyun dosyaları bu projede yok; oyunun kendi yasal kopyası gerekir.
+
+<p align="center"><b>SAS</b></p>
