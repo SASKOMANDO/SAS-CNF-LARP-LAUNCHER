@@ -189,3 +189,40 @@ pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8
     }
     bail!("no free page near the image")
 }
+
+/// Whether `c` starts with a TLS-array load this pass rewrites
+/// (`mov r64, gs:[0x58]`, not into rsp).
+fn is_tls_load(c: &[u8]) -> bool {
+    if c.len() < LOAD_LEN {
+        return false;
+    }
+    let rex = c[1];
+    let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
+    c[0] == 0x65 && (rex == 0x48 || rex == 0x4C) && c[2] == 0x8B && c[3] & 0xC7 == 0x04 && c[4..LOAD_LEN] == [0x25, 0x58, 0, 0, 0] && reg != 4
+}
+
+/// Whether `c` starts with what this pass writes in place of such a load
+/// (`call thunk; nop4`).
+fn is_redirected_load(c: &[u8]) -> bool {
+    c.len() >= LOAD_LEN && c[0] == 0xE8 && c[5..LOAD_LEN] == [0x0F, 0x1F, 0x40, 0x00]
+}
+
+/// Whether `live` (title code as it is in memory) holds `expected` (its
+/// bytes in the file), each TLS-array load of `expected` taken either as
+/// it is or as this pass rewrote it (SAS trainer's byte checks).
+pub fn same_code(live: &[u8], expected: &[u8]) -> bool {
+    if live.len() != expected.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < expected.len() {
+        if is_tls_load(&expected[i..]) && (live[i..i + LOAD_LEN] == expected[i..i + LOAD_LEN] || is_redirected_load(&live[i..])) {
+            i += LOAD_LEN;
+        } else if live[i] == expected[i] {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}

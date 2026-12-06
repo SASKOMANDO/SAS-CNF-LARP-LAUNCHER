@@ -33,6 +33,8 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// AMD's Anti-Lag 2 (`larp_gpu::antilag2`): 0 off, 1 on.
+    AntiLag,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -79,6 +81,7 @@ impl Target {
             Target::Exposure => Some("0.0 EV"),
             Target::Borderless => Some("as the window is (Alt+Enter switches)"),
             Target::Reflex => Some("on"),
+            Target::AntiLag => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
@@ -95,6 +98,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
@@ -379,6 +383,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_REFLEX"),
     },
     Setting {
+        key: "anti_lag",
+        page: Page::Picture,
+        label: "AMD Anti-Lag 2",
+        about: "The driver starts each of the title's frames as late as the card can take it, so what the controls do shows sooner. AMD cards (RX 5000 or later, Adrenalin 24.7.1 or later).",
+        target: Target::AntiLag,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("SAS_ANTILAG2"),
+    },
+    Setting {
         key: "texture_detail",
         page: Page::Picture,
         label: "Texture detail",
@@ -392,7 +406,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "first_person",
         page: Page::Picture,
         label: "First-person view",
-        about: "The view from the character's eyes, on foot and driving (the title has it, no control of its reaches it). F7 switches it too. Game build 1.0.2.1 only.",
+        about: "The view from the character's eyes, on foot and driving (the title has it, no control of its reaches it). V switches it too. Game build 1.0.2.1 only.",
         target: Target::FirstPerson,
         choices: SWITCH,
         when: When::Now,

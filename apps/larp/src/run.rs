@@ -138,6 +138,29 @@ pub fn run(
             }
             _ => None,
         };
+        // SAS keyboard and mouse: its own key caps (the controls file's keys where
+        // the player is, the menus' keys in the menus), unless PlayStation
+        // symbols or the stock pictures are asked for.
+        let sas_caps = larp_hle::modules::gameinput::sas::enabled()
+            && larp_core::controls::with(|c| c.key_prompts)
+            && !matches!(style, Some(larp_game::prompts::Style::PlayStation))
+            && env_lc.as_deref() != Some("xbox");
+        let style = if sas_caps { None } else { style };
+        if sas_caps && let Some(b) = build {
+            let offsets = larp_game::sas_prompts::HookOffsets {
+                movie_address_builder: larp_game::sas_prompts::PointerOffset(b.key_prompts.movie_address_builder.0),
+                string_assign: larp_game::sas_prompts::CodeOffset(b.key_prompts.string_assign.0),
+            };
+            let at = larp_game::sas_prompts::hook::Image {
+                base: image.base() as usize,
+                size: image.info().size_of_image as usize,
+            };
+            // SAFETY: the mapped title image; no title thread runs yet.
+            match unsafe { larp_game::sas_prompts::hook::install(&at, offsets) } {
+                Ok(()) => println!("prompts        SAS key caps: hook placed"),
+                Err(refused) => println!("prompts        SAS key caps: {refused}"),
+            }
+        }
         if let Some(style) = style {
             let label = match style {
                 larp_game::prompts::Style::PlayStation => "PlayStation symbols",
@@ -203,6 +226,17 @@ pub fn run(
     // Mouse and keyboard (`LARP_MNK=1`): the mouse camera hook, before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
+    // SAS keyboard and mouse: the mouse turns the title's camera itself, and the
+    // player's place (on foot, the vehicle's kind, the map, menus) is read from the title.
+    if larp_hle::modules::gameinput::sas::enabled() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the mapped title image; no title thread runs yet.
+        unsafe { larp_loader::cam_mouse::apply_asked(image.base() as usize, size) };
+        larp_loader::game_context::start(image.base() as usize);
+    }
+    // The SAS trainer (F1 panel; `SAS_TRAINER=0` keeps it off): its game
+    // functions are checked once the title has loaded.
+    larp_hle::trainer::start(image.base() as usize);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

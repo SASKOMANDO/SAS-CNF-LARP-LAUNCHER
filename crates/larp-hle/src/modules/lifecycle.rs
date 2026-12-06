@@ -243,6 +243,15 @@ extern "system" fn window_proc(
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
+    // SAS's mouse lock (F2, `gameinput::sas`): no cursor over the picture.
+    if message == wm::WM_SETCURSOR
+        && (lparam & 0xffff) == wm::HTCLIENT as isize
+        && super::gameinput::sas::cursor_locked()
+    {
+        // SAFETY: hides the cursor inside our client area, on the window's thread.
+        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        return 1;
+    }
     // Darner's mouse and keyboard (`LARP_MNK=1`) take the window's mouse and key messages
     // in place of the built-in mouse and keyboard, which then sees none of them.
     if let Some(answer) = mouse_and_keyboard(hwnd, message, wparam, lparam) {

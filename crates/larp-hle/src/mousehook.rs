@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use larp_loader::callhook::{self, Regs};
 
-use crate::modules::gameinput::mnk;
+use crate::modules::gameinput::{mnk, sas};
 
 const PREFERRED: usize = 0x1_4000_0000;
 const LOOK_PULL: usize = 0x00e4_e3d0;
@@ -127,17 +127,38 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
-    if !mnk::native_mouse_enabled() || is_radial_wheel_active() {
+    // Darner's mouse and keyboard, or ours (SAS) with this camera.
+    let (dx, dy, sens, invert_y) = if mnk::enabled() {
+        if !mnk::native_mouse_enabled() || is_radial_wheel_active() {
+            return;
+        }
+        let (dx, dy) = mnk::take_mouse_delta_for_block(block as usize);
+        (dx, dy, mnk::mouse_sensitivity(), mnk::mouse_invert_y())
+    } else if larp_loader::cam_mouse::look_hold() {
+        // Ours turns the camera itself; here the title is only told the player
+        // looks, so it does not swing the camera back behind them.
+        if larp_loader::cam_mouse::active() && !is_radial_wheel_active() {
+            let base = BASE.load(Ordering::Relaxed);
+            // SAFETY: as below: the live block, and the engine clock in `.data`.
+            unsafe { looked_now(base, block) };
+        }
         return;
-    }
-    let (dx, dy) = mnk::take_mouse_delta_for_block(block as usize);
+    } else if !larp_loader::cam_mouse::look_camera() {
+        // Mouse and keyboard off (the F10 menu may turn it on later).
+        return;
+    } else {
+        // Taken first, so what moved while the wheel was open is dropped.
+        let (dx, dy) = sas::take_look_delta(block as usize);
+        if is_radial_wheel_active() {
+            return;
+        }
+        (dx, dy, sas::look_sensitivity(), sas::look_invert_y())
+    };
     if dx == 0 && dy == 0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
-        let sens = mnk::mouse_sensitivity();
-        let invert_y = mnk::mouse_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
         unsafe {
@@ -169,19 +190,23 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let cur_p = pitch_ptr.read_unaligned();
             heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
             pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
-            // The block's "looked lately" fields, as a stick that moved.
-            let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
-            (block as *mut u8)
-                .add(0x8c)
-                .cast::<f32>()
-                .write_unaligned(1.0);
-            (block as *mut u8)
-                .add(0x90)
-                .cast::<u32>()
-                .write_unaligned(now_ms);
-            (block as *mut u8).add(0x94).write(1);
+            looked_now(base, block);
         }
     });
+}
+
+/// The block's "looked lately" fields, as a stick that moved.
+///
+/// # Safety
+/// `block` is the live `LookInputBlock`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
+unsafe fn looked_now(base: usize, block: u64) {
+    // SAFETY: the caller's promise.
+    unsafe {
+        let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
+        (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
+        (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
+        (block as *mut u8).add(0x94).write(1);
+    }
 }
 
 /// Whether the HUD component `hash` is shown, from the HUD manager's sorted
@@ -542,6 +567,8 @@ pub fn vehicle_seat() -> VehicleSeat {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
+    let hold = !mnk::enabled() && sas::look_hold_asked();
+    let ours = !mnk::enabled() && (sas::look_camera_asked() || hold);
     // (also with mouse and keyboard off at the start: the F10 menu may turn it on; the hook
     // acts only while it is on, `look_returned`)
     let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
@@ -553,7 +580,7 @@ pub unsafe fn install(base: usize) {
         return;
     }
     READ_BASE.store(base, Ordering::Release);
-    if !mnk::native_mouse_allowed() {
+    if !ours && !mnk::native_mouse_allowed() {
         tracing::info!("mouse and keyboard: native mouse camera off (LARP_NATIVE_MOUSE=0)");
         return;
     }
@@ -568,6 +595,20 @@ pub unsafe fn install(base: usize) {
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
+        Ok(()) if hold => {
+            larp_loader::cam_mouse::set_look_hold(true);
+            tracing::info!(
+                at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
+                "SAS mouse: the look hook tells the title the player looks (no stick nudge on foot)"
+            );
+        }
+        Ok(()) if ours => {
+            larp_loader::cam_mouse::set_look_camera(true);
+            tracing::info!(
+                at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
+                "SAS mouse: the 1:1 look camera (Darner's hook) turns the camera; [ and ] sensitivity, saved"
+            );
+        }
         Ok(()) => tracing::info!(
             at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
             sens = mnk::mouse_sensitivity(),

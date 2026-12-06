@@ -19,6 +19,7 @@ zlib-rs.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true
+zrox-rt = { path = "../zrox-rt" }
 windows-sys = { workspace = true, features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",

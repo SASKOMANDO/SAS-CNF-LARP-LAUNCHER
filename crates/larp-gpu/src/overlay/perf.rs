@@ -304,16 +304,20 @@ mod sampler {
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
             if n > 0 {
-                let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
+                let native = n as f32 * 1000.0 / sum;
+                // With frame generation the big number is what reaches the
+                // screen, the title's own frames after it.
+                let rate = match shown {
+                    Some(shown) => format!("{shown:.0}"),
+                    None => format!("{native:.0}"),
+                };
                 let mut after = rate.chars().count() as u16 * 2 + 1;
-                head.push(span(0, rate, Tone::Heading));
-                if let Some(shown) = shown {
-                    let shown = format!("({shown:.0})");
-                    let width = shown.chars().count() as u16;
-                    head.push(span(after, shown, Tone::Rgb(GENERATED)));
-                    after += width + 1;
-                }
+                head.push(span(0, rate, if shown.is_some() { Tone::Rgb(GENERATED) } else { Tone::Heading }));
                 head.push(span(after, "fps", Tone::Dim));
+                after += 4;
+                if shown.is_some() {
+                    head.push(span(after, format!("native {native:.0}"), Tone::Value));
+                }
                 head.push(right(format!("{:.1} ms", sum / n as f32), Tone::Value));
             } else {
                 head.push(span(0, "-", Tone::Dim));

@@ -1,0 +1,4 @@
+Vendored from Z-ROX 0.2.7 (GPL-3.0-or-later), unchanged except where marked.
+zrox-rt: src/link.rs gained set_host_base / is_hosted so ReVIctory can point
+the runtime at the game image it maps itself (no patched game file).
+Used by crates/victory-hle/src/zrox_cheats.rs (the F1 Cheats tab trainer).

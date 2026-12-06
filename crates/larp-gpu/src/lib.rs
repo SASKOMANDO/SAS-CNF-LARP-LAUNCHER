@@ -88,6 +88,7 @@ pub mod query;
 pub mod queue;
 mod queues;
 pub mod reflex;
+pub mod antilag2;
 pub mod regions;
 pub mod resource;
 pub mod root;

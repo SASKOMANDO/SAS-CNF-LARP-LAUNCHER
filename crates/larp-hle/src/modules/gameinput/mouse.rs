@@ -42,7 +42,8 @@ pub fn controls_mode() -> ControlsMode {
 }
 
 pub fn mnk_enabled() -> bool {
-    controls_mode() != ControlsMode::Pad
+    // SAS's keyboard and mouse (`super::sas`) takes their place.
+    controls_mode() != ControlsMode::Pad && !super::sas::enabled()
 }
 
 static RAW_DX: AtomicI32 = AtomicI32::new(0);

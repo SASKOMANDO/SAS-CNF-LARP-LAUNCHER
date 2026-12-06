@@ -1,0 +1,9 @@
+[package]
+name = "zrox-layout"
+description = "The contract between zrox-patch and the Z-ROX runtime: the supported game build, the game addresses Z-ROX uses (each with signature bytes), struct offsets, and the link-block ABI."
+publish = false
+version = "0.2.7"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[dependencies]

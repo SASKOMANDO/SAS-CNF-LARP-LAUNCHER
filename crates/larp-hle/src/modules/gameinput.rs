@@ -26,6 +26,9 @@ use crate::{HleExport, HleModule};
 
 pub mod mnk;
 pub mod mouse;
+#[cfg(any(windows, test))]
+mod mouse_raw;
+pub mod sas;
 mod playstation;
 mod script;
 mod sdl;
@@ -293,10 +296,11 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// the title gets pads at rest and no keys.
 fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
+    // Virtual keys: F10, V (first person, as in GTA V and RDR2 on PC; F7 is a
+    // trainer's), the arrows, Enter, Escape, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 11] = [
         (0x79, menu::TOGGLE),
-        (0x76, menu::FIRST_PERSON),
+        (0x56, menu::FIRST_PERSON),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),
@@ -340,7 +344,17 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         }
     }
     let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
-    if menu::input(held, anything) {
+    // F6 teleports to the map waypoint (the SAS trainer's panel, F1, is gone:
+    // Menyoo's, F7, does more): never with the settings menu.
+    let swallow = if menu::is_open() {
+        menu::input(held, anything)
+    } else {
+        use crate::trainer::panel;
+        let key = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
+        let trainer = if key(0x75) { panel::TELEPORT } else { 0 };
+        panel::input(trainer, anything) || menu::input(held, anything)
+    };
+    if swallow {
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {
         (pads, keys)
@@ -619,6 +633,7 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
+        sas::start();
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
         hub.poll();
@@ -733,7 +748,13 @@ impl State {
         // hands the keyboard is a keyboard.
         // With mouse and keyboard on (`mnk`) the keys and the mouse always
         // press the pad, a host pad or not.
-        let typed = if mnk::enabled() {
+        // Ours (SAS) first: the keys by the controls file, the mouse turning
+        // the camera; it presses the pad whether a host pad is used or not.
+        let typed = if sas::enabled() {
+            sas::pad(&keys)
+        } else if mnk::enabled() {
+            // Ours may have been on until the F10 menu switched to Darner's.
+            larp_loader::cam_mouse::set_active(false);
             mnk::pad(&keys)
         } else if HOST_PAD_USED.load(Ordering::Relaxed) {
             PadState::default()
@@ -879,6 +900,12 @@ extern "system" fn current_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    // The title takes a pad reading: the mouse counts offered with it are
+    // its frame's (`sas`, the raw reader).
+    #[cfg(windows)]
+    if kind & GAMEPAD_KIND != 0 {
+        mouse_raw::title_read();
+    }
     let hub = hub(this);
     stats::call(stats::Call::Current, hub.index(device));
     let state = hub.state();

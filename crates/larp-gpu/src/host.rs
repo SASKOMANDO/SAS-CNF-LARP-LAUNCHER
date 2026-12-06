@@ -11802,7 +11802,12 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+/// The swap chain's buffers: 3 (`LARP_SWAP_BUFFERS`, 2 to 4). With two, frame
+/// generation's extra presents wait for a free buffer, and the title's present
+/// waits behind them: its own frame rate fell to half with frame generation on.
+static BUFFERS: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+    std::env::var("LARP_SWAP_BUFFERS").ok().and_then(|v| v.trim().parse().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(3)
+});
 
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
@@ -12427,7 +12432,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(*BUFFERS, width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -12611,7 +12616,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: *BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()

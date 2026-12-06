@@ -138,9 +138,52 @@ pub fn letter_in_layout(letter: u8, scan_to_vk: impl Fn(u32) -> u32) -> u8 {
     }
 }
 
+/// The Windows virtual keys of the mouse buttons and keys [`gta_key`] names.
+pub const VK_LBUTTON: u8 = 0x01;
+pub const VK_RBUTTON: u8 = 0x02;
+/// Stands for the mouse's movement (the camera).
+pub const VK_MOUSE_MOVE: u8 = crate::controls::MOUSE_MOVE;
+pub const VK_SPACE: u8 = 0x20;
+pub const VK_SHIFT: u8 = 0xA0;
+pub const VK_CONTROL: u8 = 0xA2;
+
+/// The key (or mouse) that drives `control` on foot, as the GTA keyboard and
+/// mouse layout binds them (RDR2-style; victory-hle `gameinput.rs`): what the
+/// keyboard prompts show when `controls.ini` binds nothing else. Not the
+/// stand-in pad's [`fallback_key`].
+#[must_use]
+pub const fn gta_key(control: PadControl) -> u8 {
+    match control {
+        PadControl::Menu => VK_ESCAPE,
+        PadControl::View => b'M',
+        PadControl::A => VK_SPACE,
+        PadControl::B => VK_CONTROL,
+        PadControl::X => b'R',
+        PadControl::Y => b'E',
+        PadControl::Up => b'T',
+        PadControl::Down => b'Z',
+        PadControl::Left => VK_LEFT,
+        PadControl::Right => VK_RIGHT,
+        PadControl::LeftShoulder => VK_TAB,
+        PadControl::RightShoulder => b'Q',
+        PadControl::LeftStick => VK_SHIFT,
+        PadControl::RightStick => b'C',
+        PadControl::LeftTrigger => VK_RBUTTON,
+        PadControl::RightTrigger => VK_LBUTTON,
+        PadControl::LeftStickUp => b'W',
+        PadControl::LeftStickDown => b'S',
+        PadControl::LeftStickLeft => b'A',
+        PadControl::LeftStickRight => b'D',
+        PadControl::RightStickUp
+        | PadControl::RightStickDown
+        | PadControl::RightStickLeft
+        | PadControl::RightStickRight => VK_MOUSE_MOVE,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{PadControl, fallback_key, letter_in_layout};
+    use super::{PadControl, fallback_key, gta_key, letter_in_layout};
 
     /// An AZERTY layout's letters at the US letters' places (A and Q, W and Z swapped;
     /// the US M place holds a comma).
@@ -178,5 +221,15 @@ mod tests {
         keys.dedup();
 
         assert_eq!(keys.len(), 24);
+    }
+
+    #[test]
+    fn the_gta_layout_names_a_key_for_every_control() {
+        let mut keys: Vec<u8> = PadControl::ALL.iter().map(|&c| gta_key(c)).collect();
+        keys.sort_unstable();
+        keys.dedup();
+
+        // The four right-stick directions share the mouse.
+        assert_eq!(keys.len(), 21);
     }
 }

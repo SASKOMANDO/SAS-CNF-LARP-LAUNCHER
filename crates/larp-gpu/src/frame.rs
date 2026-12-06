@@ -176,6 +176,10 @@ pub(crate) extern "system" fn wait(
         crate::host::tick();
         crate::stall::start();
         crate::reflex::submit_begin();
+        // Before the title reads its controls for the frame: AMD's
+        // Anti-Lag 2 may hold it back here.
+        #[cfg(windows)]
+        crate::antilag2::frame_begins();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };

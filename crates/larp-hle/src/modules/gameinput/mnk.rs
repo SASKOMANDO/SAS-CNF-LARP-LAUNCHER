@@ -623,7 +623,9 @@ pub fn take_mouse_delta_for_block(block: usize) -> (i32, i32) {
 /// Asks for raw mouse input on the title's window (its own thread).
 pub(crate) fn register_raw_mouse(hwnd: HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
-    if !native_mouse_allowed() || hwnd.is_null() {
+    // Ours (SAS) reads the mouse by Raw Input on a window of its own: a process
+    // has one target window per device, so registering here took the mouse from it.
+    if !native_mouse_allowed() || hwnd.is_null() || super::sas::enabled() {
         return;
     }
     // SAFETY: a plain query.
