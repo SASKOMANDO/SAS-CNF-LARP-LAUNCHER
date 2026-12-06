@@ -40,6 +40,7 @@
   - [Keyboard & mouse](#keyboard--mouse)
   - [Your keys in the game's own prompts](#your-keys-in-the-games-own-prompts)
   - [SAS Launcher](#sas-launcher)
+  - [YouTube, TikTok and the web on the phone](#youtube-tiktok-and-the-web-on-the-phone)
   - [Menyoo trainer and teleport](#menyoo-trainer-and-teleport)
   - [Other changes](#other-changes)
 - [Controls](#controls)
@@ -52,7 +53,7 @@
 
 ## Requirements
 
-- Nothing else to download: the release zip is the whole larp-amd-fix 4.3 test 1 package
+- Nothing else to download: the release zip is the whole larp-amd-fix 4.5 package
   with everything of this fork in it.
 - Your own copy of the game: the Xbox Series build, with `game_scarlett_master.exe` and its data
   files.
@@ -62,7 +63,7 @@
 
 ## Installation
 
-1. Download **`SAS-CNF-LARP-LAUNCHER-1.0.zip`** from the [Releases page](../../releases/latest).
+1. Download **`SAS-CNF-LARP-LAUNCHER-1.1.zip`** from the [Releases page](../../releases/latest).
 2. Unpack it anywhere, in a folder of its own (not inside `Program Files`).
 3. Start **`sas-launcher.exe`**.
 4. First start only: press **SET GAME FOLDER** and pick the game's folder (the one with
@@ -74,7 +75,7 @@
 **NVIDIA cards:** set the shader heap once, from PowerShell started as administrator:
 
 ```powershell
-& "C:\path\to\SAS-CNF-LARP-LAUNCHER-1.0\bin\larp.exe" nv-profile --mb 2048
+& "C:\path\to\SAS-CNF-LARP-LAUNCHER-1.1\bin\larp.exe" nv-profile --mb 2048
 ```
 
 (`--mb 1024` for 8 GB cards.) `series-x.cmd` and `series-s.cmd` still start the game without the
@@ -84,7 +85,8 @@ The launcher saves every change at once. The game reads `options.ini` and `setti
 next start. Key changes reach a running game within a second.
 
 **Updating:** unpack the new zip into a new folder and move `data\` (saves, settings),
-`cache\` and `game-dir.txt` over. **Uninstalling:** delete the folder.
+`cache\` and `game-dir.txt` over; keep the new `options.ini` and set your values again in the
+launcher. The first start after an update can translate the shaders again. **Uninstalling:** delete the folder.
 
 ---
 
@@ -106,7 +108,8 @@ support* switches between **SAS (recommended)**, **Darner** (the package's other
 - **Every key can be changed** in the launcher's **CONTROLS** tab: up to three keys or mouse
   buttons for each action, saved in `%LOCALAPPDATA%\sas\controls.ini`.
 - **Direct mouse camera:** the mouse turns the game's camera itself, with no stick dead zone,
-  acceleration curve or snapping back.
+  acceleration curve or snapping back. It works the same in every vehicle, also in construction
+  machines and boats.
 - **Separate sensitivities** for looking, aiming, sniper scopes, vehicles and minigames. `[` and
   `]` change the camera sensitivity in game.
 - **Vehicles:**
@@ -161,6 +164,23 @@ One window for the whole package. The changes are saved at once.
   <img src=".github/assets/sas/settings-kbm.png" alt="Settings: Keyboard, mouse & mods" width="70%" />
 </p>
 
+### YouTube, TikTok and the web on the phone
+
+The in-game phone's home screen has more apps: **YouTube**, **TikTok** and **DuckDuckGo**, as live
+web pages on the phone's own screen, with sound. (The **SAS** tile opens nothing yet.)
+
+| | Mouse & keyboard | Controller |
+|---|---|---|
+| Cursor | Mouse | Left stick |
+| Click | Left mouse button | A |
+| Scroll; next / previous video in Shorts and TikTok | Mouse wheel | Right stick |
+| Back | Right mouse button, Ctrl or Backspace | B |
+| Search / play and pause | | X / Y |
+| Close the app | Esc | |
+
+They need Microsoft Edge WebView2, which comes with Windows 10 and 11. Their browser data is in
+`%LOCALAPPDATA%\SAS-larp`. *Settings → Keyboard, mouse & mods → Phone web apps* switches them off.
+
 ### Menyoo trainer and teleport
 
 - **[Menyoo DX12](https://github.com/joeplenty/menyoo-dx12) 3.1.2** by joeplenty is bundled,
@@ -171,9 +191,14 @@ One window for the whole package. The changes are saved at once.
 ### Other changes
 
 - **V** switches the first-person view.
-- **AMD Anti-Lag 2** is a setting of its own, off by default (*Settings → Display*).
-- The swap chain has three buffers by default (`swap_buffers` in `options.ini`).
-- The F9 performance panel shows frame generation's own frame rate in its headline.
+- **FSR frame generation** is paced by larp itself, which has the lower input lag. AMD's own swap
+  chain can be chosen instead (*Settings → Upscaling & frames → FSR frame generation pacing*).
+- **Straight to the screen:** a picture larger than the screen (4K on a 1440p one) skips the
+  Windows desktop, for less input lag (*Settings → Display*).
+- **AMD Anti-Lag 2** is off by default (*Settings → Upscaling & frames*). With frame generation it
+  works only through AMD's swap chain, and pauses otherwise.
+- The **F9** performance panel shows frame generation's own frame rate in its headline, and how
+  long you have been playing.
 
 ---
 
@@ -212,7 +237,7 @@ The default keys. Any of them can be changed in **Launcher → CONTROLS**.
 | F2 | Lock / free the mouse cursor |
 | F6 | Teleport to the map waypoint |
 | F7 | Menyoo trainer |
-| F9 | Performance panel (fps, frame generation, video memory) |
+| F9 | Performance panel (fps, frame generation, time played, video memory) |
 | F10 | Layer menu: resolution, upscaler, frame generation, graphics |
 | `[` / `]` | Camera sensitivity down / up |
 | Alt + Enter | Borderless fullscreen on / off |
@@ -257,6 +282,8 @@ describes it: see [LARP-AMD-README.md](LARP-AMD-README.md) and the [docs](docs/)
   the base project is kept in this repository.
 - **[Menyoo DX12](https://github.com/joeplenty/menyoo-dx12)** by joeplenty (MIT), bundled
   unmodified in the release.
+- **zeex64** and **SovietBearz0r** of VIctory (GPL-3.0): the phone's web apps are built on their
+  in-game YouTube.
 - **Z-ROX** (GPL-3.0-or-later): its runtime is vendored in `crates/zrox-rt` and
   `crates/zrox-layout` (see their `NOTICE` files).
 - **Portheon** (GPL-3.0-or-later): the keyboard key caps in the game's prompts.
@@ -272,7 +299,7 @@ every release is in this repository. Menyoo DX12 stays under its own MIT licence
 
 ## Türkçe
 
-**SAS CNF LARP LAUNCHER**, larp-amd-fix 4.3 test 1'in üzerine kurulu, hazır bir paket. Başka bir şey
+**SAS CNF LARP LAUNCHER**, larp-amd-fix 4.5'in üzerine kurulu, hazır bir paket. Başka bir şey
 indirmene gerek yok. İçinde şunlar var:
 
 - **SAS klavye-mouse desteği:**
@@ -285,11 +312,13 @@ indirmene gerek yok. İçinde şunlar var:
   - Paketin ve oyunun bütün ayarları tek pencerede; F10'daki bütün grafik ayarları da var.
   - Her sayfada RESET SETTINGS.
   - Tuş tabloları ve hassasiyetler CONTROLS sekmesinde.
+- **Telefonda YouTube, TikTok ve DuckDuckGo:** mouse tekeriyle kaydırılır; sağ tık, Ctrl veya
+  Backspace geri gider, Esc uygulamayı kapatır.
 - **Menyoo trainer** (F7) ve haritadaki işarete ışınlanma (F6).
 
 **Kurulum**
 
-1. [Releases](../../releases/latest) sayfasından **`SAS-CNF-LARP-LAUNCHER-1.0.zip`** dosyasını indir.
+1. [Releases](../../releases/latest) sayfasından **`SAS-CNF-LARP-LAUNCHER-1.1.zip`** dosyasını indir.
 2. Zip'i kendi klasörüne aç (`Program Files`'ın içine değil).
 3. **`sas-launcher.exe`**'yi çalıştır. İlk açılışta **SET GAME FOLDER** ile oyunun klasörünü
    (`game_scarlett_master.exe`'nin olduğu yer) seç.

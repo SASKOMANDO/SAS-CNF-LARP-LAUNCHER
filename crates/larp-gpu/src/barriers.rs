@@ -110,7 +110,7 @@ const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
 const LAYOUT_GENERIC_READ: u32 = 1;
-const LAYOUT_RENDER_TARGET: u32 = 2;
+pub(crate) const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
@@ -1057,6 +1057,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
+        // A web app open on the phone: its page over the phone's screen.
+        crate::phone_screen::after_barriers(list, &read.textures, &read.says, &read.copies);
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
         read.copies.clear();

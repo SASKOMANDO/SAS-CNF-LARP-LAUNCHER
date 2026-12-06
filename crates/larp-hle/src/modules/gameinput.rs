@@ -28,6 +28,8 @@ pub mod mnk;
 pub mod mouse;
 #[cfg(any(windows, test))]
 mod mouse_raw;
+#[cfg(windows)]
+pub mod phone;
 pub mod sas;
 mod playstation;
 mod script;
@@ -694,6 +696,8 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
+        #[cfg(windows)]
+        let (pads, keys) = phone::input((pads, keys));
         let events = self.state().poll(&self.devices, pads, keys);
         stats::polled();
         self.deliver(events);

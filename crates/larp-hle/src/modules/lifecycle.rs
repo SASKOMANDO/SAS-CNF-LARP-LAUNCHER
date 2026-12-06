@@ -243,6 +243,11 @@ extern "system" fn window_proc(
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
+    // An app open on the phone (`crate::phone`) has the mouse and the keys.
+    if super::gameinput::phone::window_message(hwnd, message, wparam, lparam) {
+        // (For WM_SETCURSOR: the cursor is set.)
+        return LRESULT::from(message == wm::WM_SETCURSOR);
+    }
     // SAS's mouse lock (F2, `gameinput::sas`): no cursor over the picture.
     if message == wm::WM_SETCURSOR
         && (lparam & 0xffff) == wm::HTCLIENT as isize

@@ -241,6 +241,17 @@ fn merged(a: PadState, b: PadState) -> PadState {
     }
 }
 
+/// Whether the title is looking behind: its control is held, or was let go
+/// just now (the frames in which the title turns the camera back to the front).
+#[cfg(windows)]
+fn looking_behind(last: &mut Option<Instant>, held: bool, now: Instant) -> bool {
+    const BACK: Duration = Duration::from_millis(150);
+    if held {
+        *last = Some(now);
+    }
+    last.is_some_and(|at| now.saturating_duration_since(at) < BACK)
+}
+
 /// Whether the mouse is locked to the game (F2); the window then hides the
 /// cursor over its client area. Never while larp's settings menu is open.
 #[cfg(windows)]
@@ -558,7 +569,12 @@ impl Mouse {
         use larp_loader::{cam_mouse, game_context};
         // larp's settings menu, or the layer holding the title at its menu:
         // the cursor stays free and nothing is pressed.
-        if crate::settings::is_open() || crate::trainer::panel::is_open() || larp_gpu::pipeline::holding_input() {
+        // An app open on the phone has the mouse too.
+        if crate::settings::is_open()
+            || crate::trainer::panel::is_open()
+            || larp_gpu::pipeline::holding_input()
+            || super::phone::holding()
+        {
             self.mouse_look.reset();
             self.mouse_last_poll = None;
             self.just_locked = self.mouse_locked;
@@ -660,7 +676,16 @@ impl Mouse {
                 && !game_context::in_wheel()
                 && !game_context::seat_minigame()
                 && cam_mouse::known_camera();
-            cam_mouse::set_active(self.mouse_locked && direct);
+            // Looking behind (R3 held, C) is the title's own turn of the camera:
+            // while it lasts the mouse turns nothing, the stick is not nudged
+            // and no change of the title's is dropped, or the two fight over
+            // the camera and it shakes. Aiming, R3 is something else.
+            static BEHIND: Mutex<Option<Instant>> = Mutex::new(None);
+            let behind = {
+                let held = !key_down(0x02) && !matches!(context, Context::Menu) && bound(PadControl::RightStick);
+                looking_behind(&mut lock(&BEHIND), held, now)
+            };
+            cam_mouse::set_active(self.mouse_locked && direct && !behind);
             cam_mouse::set_aim(key_down(0x02));
             let firing = context == Context::Foot && key_down(0x01);
             cam_mouse::set_fire(firing);
@@ -707,6 +732,9 @@ impl Mouse {
                 (x, y)
             } else if steering {
                 // Mouse flight: the mouse is on the left stick, the camera stays.
+                let _ = mouse_raw::poll(mouse_sens(), mouse_invert_y());
+                (0.0, 0.0)
+            } else if self.mouse_locked && behind {
                 let _ = mouse_raw::poll(mouse_sens(), mouse_invert_y());
                 (0.0, 0.0)
             } else if self.mouse_locked && direct {

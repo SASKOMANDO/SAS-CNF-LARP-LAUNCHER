@@ -35,6 +35,19 @@ impl Ini {
         self.lines.iter().filter_map(|l| split(l)).find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.to_ascii_lowercase())
     }
 
+    /// Gives the line of an option's old name its new one, unless the new
+    /// one has a line already.
+    pub fn renamed(mut self, old: &str, new: &str) -> Self {
+        if self.get(new).is_none() {
+            if let Some(value) = self.get(old) {
+                if let Some(i) = self.lines.iter().position(|l| split(l).is_some_and(|(k, _)| k.eq_ignore_ascii_case(old))) {
+                    self.lines[i] = format!("{new} = {value}");
+                }
+            }
+        }
+        self
+    }
+
     /// Sets `key` on its line, or adds a line for it at the end.
     pub fn set(&mut self, key: &str, value: &str) {
         let line = format!("{key} = {value}");
@@ -80,5 +93,12 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text, "\u{feff}; a comment\r\n[picture]\r\nFRAME_RATE = 40\r\nleave_out =\r\nfg_hudless = off\r\n");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_old_name_becomes_the_new_one() {
+        let ini = |lines: &[&str]| Ini { path: Default::default(), lines: lines.iter().map(|l| l.to_string()).collect(), bom: false };
+        assert_eq!(ini(&["anti_lag = on"]).renamed("anti_lag", "antilag2").lines, ["antilag2 = on"]);
+        assert_eq!(ini(&["anti_lag = on", "antilag2 = off"]).renamed("anti_lag", "antilag2").get("antilag2").as_deref(), Some("off"));
     }
 }

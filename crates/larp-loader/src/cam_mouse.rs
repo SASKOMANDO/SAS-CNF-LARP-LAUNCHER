@@ -11,7 +11,7 @@
 #![cfg(windows)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 const AT: usize = 0x8f_3830;
@@ -320,6 +320,11 @@ extern "system" fn on_angles(sp: usize, out: usize) {
     let (tx, ty) = (TOTAL_X.load(Ordering::Relaxed), TOTAL_Y.load(Ordering::Relaxed));
     let now = Instant::now();
     count_site(sp, now);
+    // SAFETY: the return address the call pushed.
+    let site = unsafe { (sp as *const usize).read() }.wrapping_sub(BASE.load(Ordering::Relaxed));
+    if site == FOLLOW_CALL_RETURN {
+        FOLLOW_RAN.store(now_ms(), Ordering::Relaxed);
+    }
     let mut cams = CAMERAS.lock().unwrap_or_else(|e| e.into_inner());
     let i = match cams.iter().position(|c| c.out == out) {
         Some(i) => i,
@@ -350,9 +355,6 @@ extern "system" fn on_angles(sp: usize, out: usize) {
     }
     // The follow camera's own change, with the stick still, is its turning back
     // behind the player while walking: PC players turn it themselves.
-    // SAFETY: the return address the call pushed.
-    let ret = unsafe { (sp as *const usize).read() };
-    let site = ret.wrapping_sub(BASE.load(Ordering::Relaxed));
     if site == FOLLOW_CALL_RETURN {
         FOLLOW_OUT.store(out, Ordering::Relaxed);
     }
@@ -554,17 +556,48 @@ pub fn totals() -> (i64, i64) {
     (TOTAL_X.load(Ordering::Relaxed), TOTAL_Y.load(Ordering::Relaxed))
 }
 
-/// The follow camera is one whose turning we know (1 on foot, 2 car, 3
-/// motorcycle; 0 not read yet). Others (an excavator...) get the mouse as a
-/// stick and no keepalive: their right stick may move the vehicle itself.
+/// The follow camera ran this long ago at most: it is the one shown.
+const RUNNING_MS: u64 = 500;
+
+/// The mouse may turn the camera itself: on foot, in a car and on a
+/// motorcycle (0 not read yet) always, in any other vehicle while the follow
+/// camera runs. Its mode there is no fixed number (an excavator goes from 3
+/// to 4 seconds after getting in, the log of 2026-12-06; bicycles have 4,
+/// boats 5), and as a stick the mouse turned the same camera far too slowly.
 pub fn known_camera() -> bool {
-    // 5: a boat's (the log, 2026-12-05): its right stick is the camera too,
-    // and as a stick the mouse turned it far too slowly.
-    // 4: a bicycle's (the log, 2026-12-05): the same.
-    match mode() {
+    direct_in(mode(), in_car(), FOLLOW_RAN.load(Ordering::Relaxed), now_ms())
+}
+
+fn direct_in(mode: u32, vehicle: bool, ran: u64, now: u64) -> bool {
+    match mode {
         0..=3 => true,
-        4 => crate::game_context::on_bicycle(),
-        5 => crate::game_context::in_boat(),
-        _ => false,
+        u32::MAX => false,
+        _ => vehicle && ran != 0 && now.saturating_sub(ran) < RUNNING_MS,
+    }
+}
+
+/// When the follow camera's turn was last called ([`now_ms`]; 0: never).
+static FOLLOW_RAN: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    START.elapsed().as_millis() as u64 + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::direct_in;
+
+    #[test]
+    fn the_mouse_turns_every_vehicles_follow_camera() {
+        // An excavator's mode changes while it is driven.
+        assert!(direct_in(3, true, 1000, 1010));
+        assert!(direct_in(4, true, 1000, 1010));
+        assert!(direct_in(7, true, 1000, 1010));
+        // Another camera is shown, or none of these is in a vehicle.
+        assert!(!direct_in(4, true, 1000, 2000));
+        assert!(!direct_in(4, true, 0, 10));
+        assert!(!direct_in(4, false, 1000, 1010));
+        assert!(!direct_in(u32::MAX, true, 1000, 1010));
     }
 }
