@@ -55,6 +55,7 @@ pub const CREATE_FGSWAPCHAIN_VERSION_DX12: u64 = 0x0003_000B;
 /// in, and is left in, around the call that records with it.
 pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
 pub const STATE_COMPUTE_READ: u32 = 1 << 2;
+pub const STATE_COPY_DEST: u32 = 1 << 5;
 pub const STATE_PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
 
 /// `ffxOverrideVersion`: forces a specific FidelityFX provider version ID

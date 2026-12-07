@@ -1,3 +1,8 @@
+1.4.1
+- FSR frame generation no longer makes the picture flash black when the output resolution is below 4K.
+- FSR 4 frame generation works on RX 9000 cards again: less ghosting. 1.4 always ran 3.1.
+- The HUD, the F9 panel and the F10 menu stay clean with frame generation.
+
 1.4
 - One-click updates: this tab tells you when a new version is out, installs it and starts the launcher again.
 - Ultrawide monitors: a real 21:9 or 32:9 picture instead of black bars. Settings > Display > Output resolution.

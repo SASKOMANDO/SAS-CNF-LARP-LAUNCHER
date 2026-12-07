@@ -117,6 +117,10 @@ const PICTURE_REST: D3D12_RESOURCE_STATES =
 /// lists that use them: the one they are drawn from.
 const OVER_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
+/// The sets of our copies of the planes over the picture under AMD's swap
+/// chain: the frame it shows, the one that waits and the one being copied.
+const OVER_SETS: usize = 3;
+
 /// Evaluations that fail in a row before a generator is given up for the
 /// run.
 const FAILURES_TO_GIVE_UP: u32 = 8;
@@ -892,7 +896,10 @@ static STAMPED: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] 
 struct Pictures {
     kept: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
-    over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
+    /// Sets of them, used in turn ([`Presenting::turn`]): AMD's swap chain
+    /// reads a frame's on a queue of its own while the next frame's are
+    /// copied ([`OVER_SETS`]); one set where the layer presents.
+    over: Vec<Vec<(ID3D12Resource, DXGI_FORMAT)>>,
     made_for: (u32, u32, i32),
     /// Width, height and format of each of the title's planes over it.
     over_for: Vec<(u64, u32, i32)>,
@@ -963,6 +970,8 @@ struct Presenting {
     lists: Vec<OwnList>,
     stamps: Option<Stamps>,
     pictures: Option<Arc<Pictures>>,
+    /// The set of [`Pictures::over`] the last frame's planes are in.
+    turn: usize,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
@@ -1020,6 +1029,7 @@ impl Presenting {
             lists: Vec::new(),
             stamps: Stamps::new(host),
             pictures: None,
+            turn: 0,
             feature: None,
             refused: None,
             retiring: Vec::new(),
@@ -1135,6 +1145,12 @@ impl Presenting {
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
             && crate::planes::aspect_viewport(size).is_none();
+        // The frame's own copies of the planes over it, and AMD's number of it.
+        let over = &pictures.over[self.turn % pictures.over.len()];
+        let number = match self.feature.as_deref().map(|f| &f.of) {
+            Some(Of::Fsr(context)) => context.last(),
+            _ => 0,
+        };
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run(host, STAMP_SHOW, |list| {
@@ -1156,28 +1172,30 @@ impl Presenting {
                 }
                 // Under AMD's swap chain the planes over the picture (the
                 // interface) are drawn by its present callback over every
-                // picture it shows (`crate::fsrfg::set_interface`), so they
+                // picture it shows (`crate::fsrfg::add_interface`), so they
                 // go through no generation: here only the picture.
                 let amd_ui = crate::fsrfg::proxy() && running() == Some(Generator::Fsr);
                 if amd_ui {
-                    crate::fsrfg::set_interface(Some(crate::fsrfg::UiPlanes {
-                        planes: pictures.over.clone(),
+                    crate::fsrfg::add_interface(crate::fsrfg::UiPlanes {
+                        frame: number,
+                        planes: over.clone(),
                         size,
                         format,
-                    }));
+                    });
                 }
-                if !whole || (!amd_ui && !pictures.over.is_empty()) {
+                if !whole || (!amd_ui && !over.is_empty()) {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
                     }
                     if !amd_ui {
-                        for (plane, viewed) in &pictures.over {
+                        for (plane, viewed) in over {
                             crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
                         }
                     }
                 }
-                if crate::overlay::shown() {
+                // (Under AMD's swap chain over every picture it shows, as the interface.)
+                if !amd_ui && crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
                 }
@@ -1248,13 +1266,19 @@ impl Presenting {
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
-        let over = over_descs
-            .into_iter()
-            .zip(over)
-            .map(|(mut desc, plane)| {
-                desc.Alignment = 0;
-                desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-                Some((texture(&desc, OVER_REST)?, plane.1))
+        let sets = if crate::fsrfg::proxy() && !over.is_empty() { OVER_SETS } else { 1 };
+        let over = (0..sets)
+            .map(|_| {
+                over_descs
+                    .iter()
+                    .zip(over)
+                    .map(|(desc, plane)| {
+                        let mut desc = *desc;
+                        desc.Alignment = 0;
+                        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+                        Some((texture(&desc, OVER_REST)?, plane.1))
+                    })
+                    .collect::<Option<Vec<_>>>()
             })
             .collect::<Option<Vec<_>>>()?;
         let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
@@ -1564,8 +1588,39 @@ pub(crate) fn present(
         let waited = Instant::now();
         drop(held(&SHOWING));
         note_wait(2, waited.elapsed());
+        // The frame has no inputs to generate from (a menu, a loading screen): AMD's swap chain
+        // would otherwise generate from the last ones, and lay their interface over it.
+        if crate::fsrfg::proxy()
+            && let Some(feature) = held(&PRESENTING).as_ref().and_then(|p| p.feature.clone())
+            && let Of::Fsr(context) = &feature.of
+        {
+            context.pause();
+        }
     }
     false
+}
+
+/// Whether the swap chain's buffers have the size of the title's picture
+/// rather than of the largest plane: FSR frame generation is on and goes
+/// through AMD's swap chain, whose buffers the generated frames must fill.
+pub(crate) fn at_picture_size() -> bool {
+    if !crate::fsrfg::proxy_asked() || crate::xefg::on() {
+        return false;
+    }
+    let (generator, each) = wanted();
+    generator == Generator::Fsr && each != 0
+}
+
+/// Under AMD's swap chain: waits (a tenth of a second at most) until the
+/// title's last picture has been presented. What is given to AMD's runtime
+/// for a frame counts for the next Present, which must be that frame's.
+fn last_is_presented() {
+    let until = Instant::now() + Duration::from_millis(100);
+    while held(&PRESENTING).as_ref().is_some_and(|p| !p.waiting.is_empty()) && Instant::now() < until {
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    // Taken off the waiting ones under this lock, which is held until its Present has returned.
+    drop(held(&SHOWING));
 }
 
 /// Whether the pacer was started (and may still be showing a picture).
@@ -1598,6 +1653,9 @@ fn queue_shown(
         return false;
     }
     let waited = Instant::now();
+    if target.0 == Generator::Fsr && crate::fsrfg::proxy() {
+        last_is_presented();
+    }
     let mut presenting = held(&PRESENTING);
     note_wait(2, waited.elapsed());
     let _zone = larp_tracy::zone!("frame generation: present");
@@ -1697,6 +1755,8 @@ fn queue_shown(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    p.turn = (p.turn + 1) % pictures.over.len();
+    let ours_over = &pictures.over[p.turn];
     let ran = p.run(host, STAMP_GENERATE, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -1716,7 +1776,7 @@ fn queue_shown(
             crate::barriers::record_textures(list, &read);
             list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
+            for ((ours, _), plane) in ours_over.iter().zip(over) {
                 list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 list.CopyResource(ours, &plane.0.texture);
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);

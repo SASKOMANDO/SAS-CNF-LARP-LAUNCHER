@@ -13390,7 +13390,8 @@ impl Host {
     /// Shows `shown`, a title texture's host copy, as frame `frame` (saved
     /// if captures are on), with the planes `over` laid over it in their
     /// order (`crate::planes`); the window's picture has the size of the
-    /// largest of them. The title has handed them to the display, which
+    /// largest of them (of the first with AMD's frame generation swap
+    /// chain, `crate::dlssfg::at_picture_size`). The title has handed them to the display, which
     /// on the host is the common layout (`crate::barriers`): the copy and
     /// the draws read them there, bracketed like any of the layer's own at
     /// a submission if they are not. `None` if nothing was shown; else, in
@@ -13427,7 +13428,15 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        // Under AMD's swap chain with FSR frame generation the buffers have the picture's
+        // size, and the planes are drawn down to it: the generated frames have that size, and
+        // in larger buffers (the interface is 3840x2160 below a 4K output) some of them were
+        // shown black (larp-amd issue 237, found by jmsncode).
+        let (width, height) = if crate::dlssfg::at_picture_size() {
+            own
+        } else {
+            over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)))
+        };
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)

@@ -63,7 +63,7 @@
 
 ## Installation
 
-1. Download **`SAS-CNF-LARP-LAUNCHER-1.4.zip`** from the [Releases page](../../releases/latest).
+1. Download **`SAS-CNF-LARP-LAUNCHER-1.4.1.zip`** from the [Releases page](../../releases/latest).
 2. Unpack it anywhere, in a folder of its own (not inside `Program Files`).
 3. Start **`sas-launcher.exe`**.
 4. First start only: press **SET GAME FOLDER** and pick the game's folder (the one with
@@ -75,7 +75,7 @@
 **NVIDIA cards:** set the shader heap once, from PowerShell started as administrator:
 
 ```powershell
-& "C:\path\to\SAS-CNF-LARP-LAUNCHER-1.4\bin\larp.exe" nv-profile --mb 2048
+& "C:\path\to\SAS-CNF-LARP-LAUNCHER-1.4.1\bin\larp.exe" nv-profile --mb 2048
 ```
 
 (`--mb 1024` for 8 GB cards.) `series-x.cmd` and `series-s.cmd` still start the game without the
@@ -345,7 +345,7 @@ indirmene gerek yok. İçinde şunlar var:
 
 **Kurulum**
 
-1. [Releases](../../releases/latest) sayfasından **`SAS-CNF-LARP-LAUNCHER-1.4.zip`** dosyasını indir.
+1. [Releases](../../releases/latest) sayfasından **`SAS-CNF-LARP-LAUNCHER-1.4.1.zip`** dosyasını indir.
 2. Zip'i kendi klasörüne aç (`Program Files`'ın içine değil).
 3. **`sas-launcher.exe`**'yi çalıştır. İlk açılışta **SET GAME FOLDER** ile oyunun klasörünü
    (`game_scarlett_master.exe`'nin olduğu yer) seç.

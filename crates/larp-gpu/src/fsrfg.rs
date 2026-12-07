@@ -93,16 +93,9 @@ fn pinned_version() -> Option<(u64, String)> {
     PINNED
         .get_or_init(|| {
             let asked = std::env::var("LARP_FSR_FG_VERSION").ok().map(|v| v.trim().to_owned()).unwrap_or_default();
-            let asked = if asked.is_empty() || asked.eq_ignore_ascii_case("default") {
-                // Under AMD's swap chain, which takes 3.1 unless asked ([`wrap`]), the frame
-                // generation of the same line: 4.0 on an RX 9070 XT took the card down there.
-                if !proxy_asked() {
-                    return None;
-                }
-                "3.1".to_owned()
-            } else {
-                asked
-            };
+            if asked.is_empty() || asked.eq_ignore_ascii_case("default") {
+                return None;
+            }
             let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
             let found = offered.iter().find(|(_, name)| name.contains(asked.as_str())).cloned();
             match &found {
@@ -262,6 +255,14 @@ pub(crate) fn proxy() -> bool {
     SWAP_CONTEXT.load(Relaxed) != 0
 }
 
+/// Which of the swap chain versions `offered` goes with frame generation
+/// `version`: the first of the same major version, else the first 3.
+fn same_line(version: &str, offered: &[&str]) -> Option<usize> {
+    let major = |name: &str| name.split('.').next().unwrap_or_default().to_owned();
+    let of = |wanted: &str| offered.iter().position(|name| major(name) == wanted);
+    of(&major(version)).or_else(|| of("3"))
+}
+
 /// Hands `swap_chain`, presenting on `queue`, to AMD's frame generation swap chain when it
 /// was asked for and the runtime has one. AMD's runtime does not wrap: it releases the swap
 /// chain it is given and makes a new one for the same window (FidelityFX SDK,
@@ -287,9 +288,12 @@ pub(crate) fn wrap(
     let wanted = std::env::var("LARP_FSR_SWAPCHAIN_VERSION").ok().filter(|v| !v.trim().is_empty());
     let pick = match &wanted {
         Some(w) => offered.iter().find(|(_, name)| name.contains(w.trim())),
-        // 3.1 unless asked: on an RX 9070 XT the 4.0 swap chain took the card down as its frame
-        // generation context was made (a player's log, 4.5); 3.1.7 is the one tested.
-        None => offered.iter().find(|(_, name)| name.starts_with('3')),
+        // Of the line the frame generation is of: the newest the card offers, or the one asked for.
+        None => {
+            let generation = pinned_version().or_else(|| ffx::versions(ffx::CREATE_FRAMEGENERATION).into_iter().next());
+            let names: Vec<&str> = offered.iter().map(|(_, name)| name.as_str()).collect();
+            same_line(generation.as_ref().map_or("3", |(_, name)| name), &names).map(|at| &offered[at])
+        }
     };
     tracing::info!(
         offered = ?offered.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
@@ -345,17 +349,35 @@ unsafe extern "C" fn generation_callback(params: *mut Header, context: *mut c_vo
 /// shows: copies of the title's last ones, kept by `crate::dlssfg`.
 #[derive(Clone)]
 pub(crate) struct UiPlanes {
+    /// The frame they are of, as it was given to the runtime.
+    pub frame: u64,
     pub planes: Vec<(ID3D12Resource, DXGI_FORMAT)>,
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
 }
 
-static INTERFACE: std::sync::Mutex<Option<UiPlanes>> = std::sync::Mutex::new(None);
+/// The last frames' interfaces, the newest last: AMD's swap chain shows a
+/// frame while the next one is already given to it.
+static INTERFACES: std::sync::Mutex<Vec<UiPlanes>> = std::sync::Mutex::new(Vec::new());
 
-/// The interface drawn over AMD's swap chain's pictures from now on (none:
-/// the pictures as they are).
-pub(crate) fn set_interface(interface: Option<UiPlanes>) {
-    *INTERFACE.lock().unwrap_or_else(|e| e.into_inner()) = interface;
+/// The interface drawn over AMD's swap chain's pictures of its frame.
+pub(crate) fn add_interface(interface: UiPlanes) {
+    let mut held = INTERFACES.lock().unwrap_or_else(|e| e.into_inner());
+    held.retain(|i| i.frame != interface.frame);
+    if held.len() >= 3 {
+        held.remove(0);
+    }
+    held.push(interface);
+}
+
+/// No interface is drawn over AMD's swap chain's pictures from now on.
+fn forget_interfaces() {
+    INTERFACES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// The interface of `frame`; of the newest frame if its own is not there.
+fn interface_of(interfaces: &[UiPlanes], frame: u64) -> Option<&UiPlanes> {
+    interfaces.iter().find(|i| i.frame == frame).or(interfaces.last())
 }
 
 /// `ffxCallbackDescFrameGenerationPresent`.
@@ -444,6 +466,19 @@ fn count_shown() {
     }
 }
 
+/// Keeps the panels' buffers a list of AMD's copies from until it has run:
+/// for the next [`VIEW_RING`] pictures, far more than its swap chain has on
+/// the way (its fence is not ours to ask).
+fn keep_panels(buffers: Vec<ID3D12Resource>) {
+    static KEPT: std::sync::Mutex<std::collections::VecDeque<Vec<ID3D12Resource>>> =
+        std::sync::Mutex::new(std::collections::VecDeque::new());
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    kept.push_back(buffers);
+    if kept.len() > VIEW_RING {
+        kept.pop_front();
+    }
+}
+
 /// AMD's swap chain calls this for every picture it shows, real or
 /// generated (`FfxApiPresentCallbackFunc`), to put it into the buffer that
 /// is presented: copied, with the interface drawn over it. Without it the
@@ -465,9 +500,21 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
         return ffx::ERROR;
     };
     let (current_state, output_state) = (d3d12_state(p.current.state), d3d12_state(p.output.state));
-    let interface = INTERFACE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let interface = {
+        let held = INTERFACES.lock().unwrap_or_else(|e| e.into_inner());
+        let found = interface_of(&held, p.frame).cloned();
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if let Some(found) = &found
+            && !SAID.swap(true, Relaxed)
+        {
+            tracing::info!(shown = p.frame, interface = found.frame, "FSR frame generation: the first picture with the interface over it");
+        }
+        found
+    };
     let out_size = [p.output.description.width, p.output.description.height];
-    let interface = interface.filter(|i| !i.planes.is_empty() && i.size == out_size);
+    let interface = interface.filter(|i| i.size == out_size);
+    let format = interface.as_ref().map(|i| i.format);
+    let interface = interface.filter(|i| !i.planes.is_empty());
     let to = |resource: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES| {
         if from != to {
             // SAFETY: an open list the runtime gave and its resources.
@@ -478,6 +525,8 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
     to(output, output_state, D3D12_RESOURCE_STATE_COPY_DEST);
     // SAFETY: as above.
     unsafe { list.CopyResource(output, current) };
+    #[cfg(test)]
+    tests::note_picture(list, output, out_size, p.generated);
     let mut last = D3D12_RESOURCE_STATE_COPY_DEST;
     if let (Some(interface), Some(views)) = (interface, views(host)) {
         to(output, last, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -489,6 +538,15 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
         let _ = &views.heap;
         for (plane, viewed) in &interface.planes {
             crate::planes::record_to(host, list, target, interface.size, interface.format, plane, *viewed, true);
+        }
+    }
+    // The layer's panels (F9, F10) over it, as they are: in the title's picture they would be
+    // moved with the scene behind them.
+    if let Some(format) = format.filter(|_| crate::overlay::shown()) {
+        to(output, last, D3D12_RESOURCE_STATE_COPY_DEST);
+        last = D3D12_RESOURCE_STATE_COPY_DEST;
+        if let Some(buffers) = crate::overlay::record(host, list, output, format, out_size[0], out_size[1]) {
+            keep_panels(buffers);
         }
     }
     to(output, last, output_state);
@@ -503,6 +561,8 @@ pub(crate) struct Context {
     configured_onto: AtomicUsize,
     /// The number of the next frame given to it.
     next: AtomicU64,
+    /// Generation is off under AMD's swap chain until the next frame given ([`Context::pause`]).
+    paused: std::sync::atomic::AtomicBool,
     /// The version the runtime runs for it, as it names it.
     pub(crate) provider: String,
     /// The card memory it took, in bytes (0: not said).
@@ -520,25 +580,9 @@ impl Drop for Context {
         // Under AMD's swap chain: generation off first, and its presents
         // waited for, so it calls this context no more.
         let onto = self.configured_onto.load(Relaxed);
-        set_interface(None);
+        self.pause();
+        forget_interfaces();
         if onto != 0 {
-            let off = Configure {
-                header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
-                swap_chain: onto as *mut c_void,
-                present_callback: std::ptr::null(),
-                present_callback_context: std::ptr::null_mut(),
-                generation_callback: std::ptr::null(),
-                generation_callback_context: std::ptr::null_mut(),
-                enabled: false,
-                allow_async: false,
-                hudless: Resource::NONE,
-                flags: 0,
-                only_generated: false,
-                rect: [0; 4],
-                frame: self.next.load(Relaxed),
-            };
-            // SAFETY: a context the runtime made; the description lives until the call returns.
-            unsafe { (api.configure)(&mut self.handle, &off.header) };
             let mut swap: ffx::Context = SWAP_CONTEXT.load(Relaxed) as ffx::Context;
             if !swap.is_null() {
                 let wait = WaitForPresents { header: Header::new(ffx::DISPATCH_FGSWAPCHAIN_WAIT_FOR_PRESENTS_DX12) };
@@ -593,6 +637,43 @@ pub(crate) struct Frame<'a> {
 }
 
 impl Context {
+    /// The number of the frame given last.
+    pub(crate) fn last(&self) -> u64 {
+        self.next.load(Relaxed).saturating_sub(1)
+    }
+
+    /// Under AMD's swap chain: the next presents are shown as they are,
+    /// nothing generated before them and no interface laid over them, until
+    /// a frame is given again ([`Context::generate`]).
+    pub(crate) fn pause(&self) {
+        let onto = self.configured_onto.load(Relaxed);
+        if onto == 0 || self.paused.swap(true, Relaxed) {
+            return;
+        }
+        let Some(api) = ffx::api() else { return };
+        let off = Configure {
+            header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
+            swap_chain: onto as *mut c_void,
+            present_callback: std::ptr::null(),
+            present_callback_context: std::ptr::null_mut(),
+            generation_callback: std::ptr::null(),
+            generation_callback_context: std::ptr::null_mut(),
+            enabled: false,
+            allow_async: false,
+            hudless: Resource::NONE,
+            flags: 0,
+            only_generated: false,
+            rect: [0; 4],
+            frame: self.next.load(Relaxed),
+        };
+        let mut handle = self.handle;
+        // SAFETY: a context the runtime made; the description lives until the call returns.
+        let result = unsafe { (api.configure)(&mut handle, &off.header) };
+        if result != OK {
+            tracing::warn!(result, "FSR frame generation: AMD's swap chain could not be told to pause");
+        }
+    }
+
     /// A context for pictures of `size` and `format`, from inputs of
     /// `render` at most, with creation `flags` ([`flags`]).
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
@@ -632,7 +713,7 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { handle, configured_onto: AtomicUsize::new(0), next: AtomicU64::new(0), provider, memory })
+        Ok(Context { handle, configured_onto: AtomicUsize::new(0), next: AtomicU64::new(0), paused: Default::default(), provider, memory })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
@@ -658,7 +739,11 @@ impl Context {
             generation_callback_context: if onto { self.handle } else { std::ptr::null_mut() },
             enabled: true,
             allow_async: false,
-            hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
+            // AMD's swap chain reads it after the caller's list, which leaves it a copy's
+            // destination.
+            hudless: f.hudless.map_or(Resource::NONE, |t| {
+                ffx::resource(t, if onto { ffx::STATE_COPY_DEST } else { ffx::STATE_COMPUTE_READ })
+            }),
             flags: own_flags,
             only_generated: false,
             rect,
@@ -666,6 +751,7 @@ impl Context {
         };
         if onto {
             self.configured_onto.store(f.swap_chain as usize, Relaxed);
+            self.paused.store(false, Relaxed);
         }
         // SAFETY: a context the runtime made and a description that lives
         // until the call returns.
@@ -726,5 +812,230 @@ impl Context {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_gets_its_own_frames_interface() {
+        let of = |frame| UiPlanes { frame, planes: Vec::new(), size: [0; 2], format: DXGI_FORMAT(28) };
+        forget_interfaces();
+        for frame in 4..=8 {
+            add_interface(of(frame));
+        }
+        let held = INTERFACES.lock().unwrap();
+        assert_eq!(held.iter().map(|i| i.frame).collect::<Vec<_>>(), [6, 7, 8]);
+        // The frame on the screen is behind the newest one given.
+        assert_eq!(interface_of(&held, 7).map(|i| i.frame), Some(7));
+        assert_eq!(interface_of(&held, 2).map(|i| i.frame), Some(8));
+        assert!(interface_of(&[], 7).is_none());
+    }
+
+    #[test]
+    fn the_swap_chain_is_of_the_generations_line() {
+        assert_eq!(same_line("4.0.2", &["4.0.0", "3.1.7"]), Some(0));
+        assert_eq!(same_line("3.1.6", &["4.0.0", "3.1.7"]), Some(1));
+        assert_eq!(same_line("4.0.2", &["3.1.7"]), Some(0));
+        assert_eq!(same_line("4.0.2", &[]), None);
+    }
+
+    /// The middle pixel of every picture AMD's swap chain shows, read back
+    /// for [`frames_are_generated_on_the_card`]: the buffer, and for each
+    /// picture whether it was generated.
+    static PIXELS: std::sync::Mutex<Option<(ID3D12Resource, Vec<bool>)>> = std::sync::Mutex::new(None);
+    const PIXELS_MOST: usize = 1024;
+
+    /// `output`, a copy's destination, is the picture about to be shown.
+    pub(super) fn note_picture(list: &ID3D12GraphicsCommandList, output: &ID3D12Resource, size: [u32; 2], generated: bool) {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let mut held = PIXELS.lock().unwrap();
+        let Some((buffer, kinds)) = held.as_mut().filter(|(_, kinds)| kinds.len() < PIXELS_MOST) else { return };
+        let at = kinds.len() as u64 * 256;
+        kinds.push(generated);
+        // SAFETY: an open list of the runtime's, its buffer and ours, with room at `at`.
+        unsafe {
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(output),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let footprint = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(28), Width: 1, Height: 1, Depth: 1, RowPitch: 256 };
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at, Footprint: footprint },
+                },
+            };
+            let [x, y] = size.map(|n| n / 2);
+            let pixel = D3D12_BOX { left: x, top: y, front: 0, right: x + 1, bottom: y + 1, back: 1 };
+            let there = crate::host::transition(output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            let back = crate::host::transition(output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            list.ResourceBarrier(&[there]);
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&pixel));
+            list.ResourceBarrier(&[back]);
+        }
+    }
+
+    /// AMD's swap chain and frame generation as in the game, on a hidden
+    /// window with a grey picture: the card stays, and no picture is black.
+    /// `LARP_FSR_PATH` names AMD's files; `LARP_FSR_FG_PROXY=1`, and
+    /// `LARP_FSR_FG_VERSION` / `LARP_FSR_SWAPCHAIN_VERSION` as wanted.
+    #[test]
+    #[ignore = "needs an AMD card, FidelityFX's files and no game running"]
+    fn frames_are_generated_on_the_card() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        println!("{}", ffx::prepare().unwrap());
+        assert!(proxy_asked());
+        let host = crate::host::host().unwrap();
+        let device = &host.device;
+        // SAFETY: plain object creation.
+        let queue: &ID3D12CommandQueue = &unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }.unwrap();
+        let (size, render, format) = ([2560u32, 1440u32], [1712u32, 960u32], DXGI_FORMAT_R8G8B8A8_UNORM);
+        // SAFETY: plain object creation and calls on live objects of this test, each list run to its end.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                windows::core::w!("larp test"),
+                WS_POPUP,
+                0, 0, size[0] as i32, size[1] as i32,
+                None, None, None, None,
+            )
+            .unwrap();
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: size[0],
+                Height: size[1],
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                ..Default::default()
+            };
+            let chain = factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).unwrap().cast().unwrap();
+            let Ok(chain) = wrap(chain, queue) else { panic!("AMD's swap chain was not made") };
+            let mut swap: ffx::Context = SWAP_CONTEXT.load(Relaxed) as ffx::Context;
+            println!("swap chain {:?}", ffx::provider(&mut swap));
+            let texture = |size: [u32; 2], format, flags, state| {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(size[0]),
+                    Height: size[1],
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: flags,
+                    ..Default::default()
+                };
+                crate::dlssfg::texture(&desc, state).unwrap()
+            };
+            let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            let depth = texture(render, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, read);
+            let vectors = texture(render, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, read);
+            let picture = texture(size, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, read);
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let buffer = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256 * PIXELS_MOST as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut pixels: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut pixels)
+                .unwrap();
+            let pixels = pixels.unwrap();
+            *PIXELS.lock().unwrap() = Some((pixels.clone(), Vec::new()));
+            let context = Context::make(size, format, render, flags(true, false, false, format)).unwrap();
+            println!("frame generation {} {} MB", context.provider, context.memory >> 20);
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            list.Close().unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let finish = |value: u64| {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while fence.GetCompletedValue() < value {
+                    assert!(std::time::Instant::now() < until, "the card does not answer: {:?}", device.GetDeviceRemovedReason());
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            };
+            for n in 1..=300u64 {
+                // A menu in between, and the world again.
+                let menu = (100..120).contains(&n);
+                allocator.Reset().unwrap();
+                list.Reset(&allocator, None).unwrap();
+                if menu {
+                    context.pause();
+                } else {
+                    let frame = Frame {
+                        swap_chain: chain.as_raw(),
+                        depth: &depth,
+                        vectors: &vectors,
+                        picture: &picture,
+                        output: &picture,
+                        size,
+                        format,
+                        render,
+                        jitter: [0.0; 2],
+                        vectors_scale: [1.0; 2],
+                        planes: [f32::MAX, 0.1],
+                        fov: 1.0,
+                        frame_ms: 20.0,
+                        reset: n == 1 || n == 120,
+                        position: [0.0; 3],
+                        up: [0.0, 1.0, 0.0],
+                        right: [1.0, 0.0, 0.0],
+                        forward: [0.0, 0.0, 1.0],
+                        hudless: None,
+                    };
+                    context.generate(&list, &frame).unwrap();
+                    add_interface(UiPlanes { frame: context.last(), planes: Vec::new(), size, format });
+                }
+                let back: ID3D12Resource = chain.GetBuffer(chain.GetCurrentBackBufferIndex()).unwrap();
+                let (present, target) = (D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                list.ResourceBarrier(&[crate::host::transition(&back, present, target)]);
+                list.ClearRenderTargetView(host.rtv(0, Some(&back), None), &[0.5, 0.5, 0.5, 1.0], None);
+                list.ResourceBarrier(&[crate::host::transition(&back, target, present)]);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                drop(back);
+                chain.Present(0, DXGI_PRESENT(0)).ok().unwrap_or_else(|e| panic!("{e}: {:?}", device.GetDeviceRemovedReason()));
+                queue.Signal(&fence, n).unwrap();
+                finish(n);
+                let mut message = MSG::default();
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            drop(context);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            device.GetDeviceRemovedReason().unwrap();
+            let (_, kinds) = PIXELS.lock().unwrap().take().unwrap();
+            let mut data = std::ptr::null_mut();
+            pixels.Map(0, None, Some(&mut data)).unwrap();
+            let shown: Vec<(bool, u8)> =
+                kinds.iter().enumerate().map(|(i, &generated)| (generated, *data.cast::<u8>().add(i * 256))).collect();
+            for generated in [false, true] {
+                let of: Vec<u8> = shown.iter().filter(|s| s.0 == generated).map(|s| s.1).collect();
+                println!("generated {generated}: {} pictures, darkest {:?}, brightest {:?}", of.len(), of.iter().min(), of.iter().max());
+                assert!(of.len() > 200);
+                assert!(of.iter().all(|v| (100..=156).contains(v)), "a black or wrong picture: {of:?}");
+            }
+        }
     }
 }
