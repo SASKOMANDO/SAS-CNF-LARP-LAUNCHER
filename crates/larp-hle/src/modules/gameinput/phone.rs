@@ -31,9 +31,11 @@ pub fn holding() -> bool {
     phone_screen::is_open() || HELD_BACK.load(Ordering::Acquire)
 }
 
-/// The apps' share of a poll, behind the layer's own menu.
+/// The apps' share of a poll, behind the layer's own menu. `lately`: a key
+/// was pressed lately and is still down (`super::key_lately`).
 pub(super) fn input(
     (pads, keys): ([Option<PadState>; PADS], Vec<KeyState>),
+    lately: bool,
 ) -> ([Option<PadState>; PADS], Vec<KeyState>) {
     static PREVIOUS: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
     if phone_screen::is_open() {
@@ -60,7 +62,7 @@ pub(super) fn input(
         // The mouse's buttons, left to right, with its two side ones.
         // SAFETY: a plain query.
         let mouse = [1, 2, 4, 5, 6].into_iter().any(|vk| unsafe { GetAsyncKeyState(vk) } < 0);
-        if !mouse && keys.is_empty() && !pads.iter().flatten().any(|p| p.buttons != 0) {
+        if !mouse && !lately && !pads.iter().flatten().any(|p| p.buttons != 0) {
             HELD_BACK.store(false, Ordering::Release);
             return (pads, keys);
         }

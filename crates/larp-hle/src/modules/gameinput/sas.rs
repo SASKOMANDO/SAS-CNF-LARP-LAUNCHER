@@ -90,7 +90,8 @@ fn feel(context: Context, down: &impl Fn(u8) -> bool, pad: &mut PadState, now: I
             .unwrap_or(110.0)
     });
     let n = down(b'N');
-    let pressed = n && !N_WAS.swap(n, Ordering::Relaxed);
+    // (Noted at every poll, let go too, or N would act only once.)
+    let pressed = !N_WAS.swap(n, Ordering::Relaxed) && n;
     if context == Context::Foot {
         if pressed {
             WALKING.fetch_xor(true, Ordering::Relaxed);

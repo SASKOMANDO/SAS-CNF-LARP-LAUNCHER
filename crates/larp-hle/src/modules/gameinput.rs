@@ -24,6 +24,8 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+#[cfg(windows)]
+mod keywatch;
 pub mod mnk;
 pub mod mouse;
 #[cfg(any(windows, test))]
@@ -293,10 +295,31 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// Since when each key is down.
+static DOWN_SINCE: Mutex<[Option<Instant>; 256]> = Mutex::new([None; 256]);
+
+/// Whether a key was pressed lately and is still down. After a menu of the
+/// layer's closes, the title gets no keys until the ones that closed it are
+/// let go; a key that is down for good does not count there. (Some keyboards
+/// and programs leave one down, a media key for one: the title would never
+/// get the keyboard back, until the window loses focus.)
+fn key_lately(since: &mut [Option<Instant>; 256], keys: &[KeyState], now: Instant) -> bool {
+    const LATELY: Duration = Duration::from_secs(3);
+    for (vk, at) in since.iter_mut().enumerate() {
+        if !keys.iter().any(|k| usize::from(k.virtual_key) == vk) {
+            *at = None;
+        }
+    }
+    keys.iter().any(|k| {
+        let at = *since[usize::from(k.virtual_key)].get_or_insert(now);
+        now.saturating_duration_since(at) < LATELY
+    })
+}
+
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads and keyboard. While the menu takes the input
-/// the title gets pads at rest and no keys.
-fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+/// the title gets pads at rest and no keys. `lately`: [`key_lately`].
+fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>, lately: bool) -> ([Option<PadState>; PADS], Vec<KeyState>) {
     use crate::settings as menu;
     // Virtual keys: F10, V (first person, as in GTA V and RDR2 on PC; F7 is a
     // trainer's), the arrows, Enter, Escape, Tab, Page Up, Page Down.
@@ -345,7 +368,7 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
             }
         }
     }
-    let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
+    let anything = lately || pads.iter().flatten().any(PadState::pressed);
     // F6 teleports to the map waypoint (the SAS trainer's panel, F1, is gone:
     // Menyoo's, F7, does more): never with the settings menu.
     let swallow = if menu::is_open() {
@@ -695,9 +718,14 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
         #[cfg(windows)]
-        let (pads, keys) = phone::input((pads, keys));
+        let moving = keywatch::seen(&keys);
+        let lately = key_lately(&mut lock(&DOWN_SINCE), &keys, Instant::now());
+        let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys), lately));
+        #[cfg(windows)]
+        let (pads, keys) = phone::input((pads, keys), lately);
+        #[cfg(windows)]
+        keywatch::polled(moving, &keys, host::focused());
         let events = self.state().poll(&self.devices, pads, keys);
         stats::polled();
         self.deliver(events);
@@ -765,6 +793,8 @@ impl State {
         } else {
             fallback(&keys)
         };
+        #[cfg(windows)]
+        keywatch::pad(&typed);
         for (slot, pad) in pads.into_iter().enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -945,6 +975,8 @@ extern "system" fn current_reading(
 fn counted(state: &State, device: Option<usize>, found: Option<&Ref>, current: bool) {
     match found {
         Some(r) if matches!(r.value, Value::Pad(_)) => {
+            #[cfg(windows)]
+            keywatch::title_read();
             // SAFETY: our readings name one of the hub's devices.
             let index = unsafe { (*r.device).index };
             let newest = state.slots[index].sequence;
@@ -1618,7 +1650,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
@@ -1699,5 +1731,30 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    /// A media key down for good (0xB1) does not keep the keyboard from the
+    /// title after a menu; the key that closed the menu does, until let go.
+    #[test]
+    fn a_key_stuck_down_does_not_count() {
+        let keys = |vks: &[u8]| -> Vec<KeyState> {
+            vks.iter().map(|&virtual_key| KeyState { virtual_key, ..Default::default() }).collect()
+        };
+        let mut since = [None; 256];
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        assert!(key_lately(&mut since, &keys(&[0xB1]), at(0)));
+        assert!(!key_lately(&mut since, &keys(&[0xB1]), at(5000)));
+        assert!(key_lately(&mut since, &keys(&[0xB1, 0x1B]), at(5008)));
+        assert!(key_lately(&mut since, &keys(&[0xB1, 0x1B]), at(5200)));
+        assert!(!key_lately(&mut since, &keys(&[0xB1]), at(5208)));
+        // Let go and pressed again, it is a new press.
+        assert!(!key_lately(&mut since, &[], at(5300)));
+        assert!(key_lately(&mut since, &keys(&[0xB1]), at(5308)));
     }
 }
