@@ -2173,6 +2173,8 @@ fn set_weather_immediate(base: usize, index: u32, lock: bool) -> Result<String, 
     if count == 0 || index >= count {
         return Err(format!("Weather index {index} out of range (table has {count} entries)."));
     }
+    // Before the title holds it: the weather fixes release what nobody locked.
+    feed::set_locked_weather(lock.then_some(index));
     type SetImmediate = unsafe extern "system" fn(u32, u32);
     // SAFETY: verified at load; flags bit 0 = lock weather.
     unsafe { game::<SetImmediate>(base, WEATHER_SET_IMMEDIATE)(index, u32::from(lock)) };

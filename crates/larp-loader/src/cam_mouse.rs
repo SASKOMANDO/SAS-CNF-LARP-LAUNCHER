@@ -230,6 +230,57 @@ fn no_recenter() -> bool {
     *V
 }
 
+/// A camera's angles that the first turn of a frame writes ([`FOLLOW_CALL_RETURN`]),
+/// and those of the second ([`AIM_CALL_RETURN`]), from the camera's start.
+const FIRST_ANGLES: usize = 0x10;
+const SECOND_ANGLES: usize = 0x1c70;
+/// The camera's look input (heading and pitch change of the frame, radians:
+/// the block `+0xe4e3d0` fills), and its "the player looks" byte.
+const LOOK_INPUT: usize = 0xa70;
+const LOOKS: usize = LOOK_INPUT + 0x94;
+
+thread_local! {
+    /// The camera the first turn of the frame was called for, and what the
+    /// mouse turned it. The title calls both turns one after the other.
+    static TURNED: std::cell::Cell<(usize, f32, f32)> = const { std::cell::Cell::new((0, 0.0, 0.0)) };
+}
+
+/// When the title last wanted to keep a camera on its point ([`KEEP_POINT_RETURN`]).
+static KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// Aim, or a shot from the hip, began or ended a moment ago.
+fn near_edge(now: Instant) -> bool {
+    AIM_EDGE.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| now.duration_since(t).as_millis() < 1500)
+        || FIRE_END.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| now.duration_since(t).as_millis() < AFTER_FIRE_MS)
+}
+
+/// While the title keeps a camera on a point of the world, tells it what the
+/// mouse turned: it then moves the point along (`+0x4200b40`) instead of
+/// turning the camera back. Only then: at other times the title would take
+/// it for a stick that moves the aim and open the reticle. Both turns of the
+/// frame have read the input by now, so nothing turns twice.
+///
+/// # Safety
+/// `camera` is the camera whose second turn is being called.
+unsafe fn tell_point(camera: usize, now: Instant) {
+    let (turned, dh, dp) = TURNED.take();
+    if turned != camera || (dh == 0.0 && dp == 0.0) {
+        return;
+    }
+    let kept = KEPT.load(Ordering::Relaxed);
+    if !near_edge(now) && (kept == 0 || now_ms().saturating_sub(kept) > 300) {
+        return;
+    }
+    // SAFETY: the caller's promise; the camera is far larger than these offsets.
+    unsafe {
+        let h = (camera + LOOK_INPUT) as *mut f32;
+        let p = (camera + LOOK_INPUT + 4) as *mut f32;
+        h.write(h.read() + dh);
+        p.write(p.read() + dp);
+        ((camera + LOOKS) as *mut u8).write(1);
+    }
+}
+
 struct Camera {
     out: usize,
     seen: (i64, i64),
@@ -324,6 +375,7 @@ extern "system" fn on_angles(sp: usize, out: usize) {
     let site = unsafe { (sp as *const usize).read() }.wrapping_sub(BASE.load(Ordering::Relaxed));
     if site == FOLLOW_CALL_RETURN {
         FOLLOW_RAN.store(now_ms(), Ordering::Relaxed);
+        TURNED.set((0, 0.0, 0.0));
     }
     let mut cams = CAMERAS.lock().unwrap_or_else(|e| e.into_inner());
     let i = match cams.iter().position(|c| c.out == out) {
@@ -363,6 +415,10 @@ extern "system" fn on_angles(sp: usize, out: usize) {
     if (site != FOLLOW_CALL_RETURN && site != AIM_CALL_RETURN) || look_camera() {
         return;
     }
+    if site == AIM_CALL_RETURN {
+        // SAFETY: the second turn's angles lie in the camera it is called for.
+        unsafe { tell_point(out - SECOND_ANGLES, now) };
+    }
     if no_recenter() || keepalive() {
         // The stick then only says "the player looks" (`keepalive`): its turn,
         // and the camera's turning back behind the player, are not kept.
@@ -396,6 +452,9 @@ extern "system" fn on_angles(sp: usize, out: usize) {
     let k = if AIM.load(Ordering::Relaxed) { aim_speed() } else { sens() };
     let dh = -(dx as f32) * k;
     let dp = if invert_y() { dy as f32 * k } else { -(dy as f32) * k };
+    if site == FOLLOW_CALL_RETURN {
+        TURNED.set((out - FIRST_ANGLES, dh, dp));
+    }
     // SAFETY: the fifth and sixth arguments, floats in the caller's frame.
     unsafe {
         let h = (sp + 0x28) as *mut f32;
@@ -484,18 +543,25 @@ unsafe fn hook(base: usize, size: usize, at: usize, head: &[u8], callback: usize
     true
 }
 
-/// The title's `+0x5720c90(camera, angles)`: sets a camera's angles from others. For about
-/// 0.6 s after aim it sets the follow camera's from the player's facing every other frame
-/// (from `+0x73cb00` and others): the camera then stays put whatever the mouse does. With
-/// the mouse looking the camera is already where aim left it, so that re-alignment is skipped.
+/// The title's `+0x5720c90(camera, angles)`: sets a camera's angles from others. With the
+/// mouse looking the camera is already where aim left it, so a re-alignment near aim is
+/// skipped, except the title's keeping the point looked at ([`KEEP_POINT_RETURN`]).
 const SET_AT: usize = 0x572_0c90;
 /// push r14; push rsi; push rdi; push rbx; sub rsp, 38h
 const SET_HEAD: [u8; 9] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x38];
 
+/// Where `+0xed4c80`'s call returns. Going into aim (or a scope) and out of it the view moves
+/// from behind the player to the eye and back; for about 0.6 s the title turns the camera to
+/// the point of the world that was in the middle of the screen, so it stays there
+/// (`+0x123dfe0`). Skipped, a scope opened beside what the player looked at (the user,
+/// 2026-12-07: above it and to the left). The point follows the look input, where the
+/// mouse's turn was missing: that held the camera still; now see [`tell_point`].
+const KEEP_POINT_RETURN: usize = 0xed_4d84;
+
 /// When aim last ended.
 static AIM_END: Mutex<Option<Instant>> = Mutex::new(None);
 
-extern "system" fn on_set_angles(sp: usize, _angles: usize, camera: usize) -> u32 {
+extern "system" fn on_set_angles(sp: usize, angles: usize, camera: usize) -> u32 {
     let out = FOLLOW_OUT.load(Ordering::Relaxed);
     if out == 0 || !ACTIVE.load(Ordering::Relaxed) {
         return 0;
@@ -513,25 +579,32 @@ extern "system" fn on_set_angles(sp: usize, _angles: usize, camera: usize) -> u3
         }
         return u32::from(follow);
     }
+    // SAFETY: the return address the call pushed.
+    let from = unsafe { (sp as *const usize).read() }.wrapping_sub(BASE.load(Ordering::Relaxed));
+    let keeps_point = from == KEEP_POINT_RETURN;
+    if keeps_point && follow {
+        KEPT.store(now_ms(), Ordering::Relaxed);
+    }
     // Going into aim and out of it.
-    let near_edge = AIM_EDGE.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| now.duration_since(t).as_millis() < 1500)
-        || FIRE_END.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| now.duration_since(t).as_millis() < AFTER_FIRE_MS);
-    if !near_edge {
+    if !near_edge(now) {
         return 0;
     }
     static LOGGED: AtomicUsize = AtomicUsize::new(0);
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
-        // SAFETY: the return address the call pushed.
-        let ret = unsafe { (sp as *const usize).read() };
+        // SAFETY: the angles the camera has and those the call gives it (heading, pitch).
+        let (had, wanted) = unsafe { (((camera + FIRST_ANGLES) as *const [f32; 2]).read(), (angles as *const [f32; 2]).read()) };
         tracing::info!(
-            from = format_args!("{:#x}", ret.wrapping_sub(BASE.load(Ordering::Relaxed))),
+            from = format_args!("{from:#x}"),
             follow,
             aim = AIM.load(Ordering::Relaxed),
             camera = format_args!("{camera:#x}"),
+            heading = wanted[0] - had[0],
+            pitch = wanted[1] - had[1],
+            kept = keeps_point || !follow,
             "mouse direct: a camera's re-alignment near an aim edge"
         );
     }
-    u32::from(follow)
+    u32::from(follow && !keeps_point)
 }
 
 /// # Safety
@@ -586,7 +659,33 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::direct_in;
+    use super::{KEPT, LOOK_INPUT, LOOKS, TURNED, direct_in, now_ms, tell_point};
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    #[test]
+    fn the_kept_point_moves_with_the_mouse() {
+        let mut camera = vec![0u32; 0x2000 / 4];
+        let at = camera.as_mut_ptr() as usize;
+        let tell = |turned: (usize, f32, f32)| {
+            TURNED.set(turned);
+            // SAFETY: the buffer is as large as a camera.
+            unsafe { tell_point(at, Instant::now()) };
+        };
+        // No point is kept, then another camera was turned.
+        tell((at, 0.25, -0.5));
+        KEPT.store(now_ms(), Ordering::Relaxed);
+        tell((at + 0x10, 0.25, -0.5));
+        // SAFETY: inside the buffer, which is `u32`s.
+        let read = |o: usize| unsafe { ((at + o) as *const u32).read_volatile() };
+        assert_eq!((read(LOOK_INPUT), read(LOOK_INPUT + 4), read(LOOKS)), (0, 0, 0));
+        tell((at, 0.25, -0.5));
+        assert_eq!((f32::from_bits(read(LOOK_INPUT)), f32::from_bits(read(LOOK_INPUT + 4)), read(LOOKS)), (0.25, -0.5, 1));
+        // One turn is told once.
+        // SAFETY: as above.
+        unsafe { tell_point(at, Instant::now()) };
+        assert_eq!(f32::from_bits(read(LOOK_INPUT)), 0.25);
+    }
 
     #[test]
     fn the_mouse_turns_every_vehicles_follow_camera() {

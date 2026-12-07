@@ -16,7 +16,7 @@
 //!   what the game did is said back ([`cheat_outcome`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 struct Section {
@@ -1227,6 +1227,17 @@ pub fn publish_weathers(entries: Vec<WeatherEntry>, current_from: u32, current_t
         current_to,
         locked,
     };
+}
+
+/// The weather type the player locked here (*Lock weather*), by index; -1 none.
+static LOCKED_WEATHER: AtomicI32 = AtomicI32::new(-1);
+
+pub fn set_locked_weather(index: Option<u32>) {
+    LOCKED_WEATHER.store(index.and_then(|i| i32::try_from(i).ok()).unwrap_or(-1), Relaxed);
+}
+
+pub fn locked_weather() -> Option<u32> {
+    u32::try_from(LOCKED_WEATHER.load(Relaxed)).ok()
 }
 
 pub fn weathers() -> WeatherCatalog {

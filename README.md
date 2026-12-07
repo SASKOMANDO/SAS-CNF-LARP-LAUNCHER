@@ -63,7 +63,7 @@
 
 ## Installation
 
-1. Download **`SAS-CNF-LARP-LAUNCHER-1.2.zip`** from the [Releases page](../../releases/latest).
+1. Download **`SAS-CNF-LARP-LAUNCHER-1.3.zip`** from the [Releases page](../../releases/latest).
 2. Unpack it anywhere, in a folder of its own (not inside `Program Files`).
 3. Start **`sas-launcher.exe`**.
 4. First start only: press **SET GAME FOLDER** and pick the game's folder (the one with
@@ -75,7 +75,7 @@
 **NVIDIA cards:** set the shader heap once, from PowerShell started as administrator:
 
 ```powershell
-& "C:\path\to\SAS-CNF-LARP-LAUNCHER-1.2\bin\larp.exe" nv-profile --mb 2048
+& "C:\path\to\SAS-CNF-LARP-LAUNCHER-1.3\bin\larp.exe" nv-profile --mb 2048
 ```
 
 (`--mb 1024` for 8 GB cards.) `series-x.cmd` and `series-s.cmd` still start the game without the
@@ -190,6 +190,10 @@ They need Microsoft Edge WebView2, which comes with Windows 10 and 11. Their bro
 
 ### Other changes
 
+- **The weather changes by itself again.** Weather forced by a mission or a script used to stay
+  for good; it is let go now and the game's own schedule goes on. Weather you lock yourself with
+  Menyoo stays.
+- **Sniper scopes** open on what was in the middle of the screen.
 - **V** switches the first-person view.
 - **FSR frame generation** is paced by larp itself, which has the lower input lag. AMD's own swap
   chain can be chosen instead (*Settings → Upscaling & frames → FSR frame generation pacing*).
@@ -285,6 +289,8 @@ describes it: see [LARP-AMD-README.md](LARP-AMD-README.md) and the [docs](docs/)
   unmodified in the release.
 - **zeex64** and **SovietBearz0r** of VIctory (GPL-3.0): the phone's web apps are built on their
   in-game YouTube.
+- **[larp-weather-fix](https://github.com/sov87/larp-weather-fix)** by sov87 (GPL-3.0-or-later):
+  the weather that moves on by itself again.
 - **Z-ROX** (GPL-3.0-or-later): its runtime is vendored in `crates/zrox-rt` and
   `crates/zrox-layout` (see their `NOTICE` files).
 - **Portheon** (GPL-3.0-or-later): the keyboard key caps in the game's prompts.
@@ -316,10 +322,11 @@ indirmene gerek yok. İçinde şunlar var:
 - **Telefonda YouTube, TikTok ve DuckDuckGo:** mouse tekeriyle kaydırılır; sağ tık, Ctrl veya
   Backspace geri gider, Esc uygulamayı kapatır.
 - **Menyoo trainer** (F7) ve haritadaki işarete ışınlanma (F6).
+- **Kendi kendine değişen hava:** görevlerden sonra takılı kalan hava bırakılır.
 
 **Kurulum**
 
-1. [Releases](../../releases/latest) sayfasından **`SAS-CNF-LARP-LAUNCHER-1.2.zip`** dosyasını indir.
+1. [Releases](../../releases/latest) sayfasından **`SAS-CNF-LARP-LAUNCHER-1.3.zip`** dosyasını indir.
 2. Zip'i kendi klasörüne aç (`Program Files`'ın içine değil).
 3. **`sas-launcher.exe`**'yi çalıştır. İlk açılışta **SET GAME FOLDER** ile oyunun klasörünü
    (`game_scarlett_master.exe`'nin olduğu yer) seç.
