@@ -564,8 +564,16 @@ enum Job {
     Created,
 }
 
+/// For tests that read a run's pipeline cache: nothing is written to it.
+#[cfg(test)]
+pub(crate) static READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Hands `blob` to the writer.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
+    #[cfg(test)]
+    if READ_ONLY.load(Relaxed) {
+        return;
+    }
     QUEUED
         .lock()
         .unwrap_or_else(|e| e.into_inner())

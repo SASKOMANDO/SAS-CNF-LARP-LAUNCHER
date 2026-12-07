@@ -91,6 +91,8 @@ fn host_values(hash: &mut blake3::Hasher) {
         u8::from(larp_shader::emit::host_uses_wave32()),
         u8::from(larp_shader::emit::bvh_fences_enabled()),
         u8::from(larp_shader::emit::heap_first_lane()),
+        // (an AMD host's joined descriptors, `lower::Lower::split_join`)
+        u8::from(larp_shader::emit::host_is_amd_now()),
     ]);
     // And the widest waves the host runs: a host of 64-lane waves retries
     // with the 32-lane forms what does not translate for 64.

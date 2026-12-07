@@ -794,6 +794,95 @@ mod tests {
         for _ in 0..2 { assert!(Arc::ptr_eq(&live, &stored.resolve("pixel", &live.hash).unwrap())); }
     }
 
+    /// Every listed pipeline made by the card's driver as a start makes them, without the title;
+    /// one whose blob is in the cache is not compiled again. A driver whose compiler crashes on
+    /// one ends the process, and the last `making` line names it. `LARP_LIST_BENCH_DIR` is the
+    /// pipeline cache (only read), `LARP_SHADER_REPLACE` the replacements' folder,
+    /// `LARP_COMPILE_SHADERS` a folder for translations; `LARP_COMPILE_SHARD=<i>/<n>` takes one
+    /// part of n, `LARP_COMPILE_FROM` starts at a record, `LARP_COMPILE_ONLY` names programs to
+    /// make, `LARP_COMPILE_STAGES=compute` takes the compute pipelines alone, and
+    /// `LARP_COMPILE_CARD=1002:7550` is the only card it runs on.
+    #[test]
+    #[ignore = "offline, on the card: LARP_LIST_BENCH_DIR is a populated pipeline cache"]
+    fn listed_pipelines_compile_on_the_card() {
+        use std::io::Write as _;
+        use windows::Win32::Graphics::Dxgi::*;
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        crate::shader_replace::open().unwrap();
+        crate::pipeline::blobs::READ_ONLY.store(true, Relaxed);
+        crate::pipeline::blobs::use_pipeline_cache(dir.clone());
+        if let Some(shaders) = std::env::var_os("LARP_COMPILE_SHADERS") {
+            crate::shader_cache::use_shader_cache(shaders.into());
+        }
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        let host = crate::host::host().expect("no host device");
+        // The card the device is of: a PC's second one takes over where the first gives none.
+        // SAFETY: plain calls on live objects.
+        let card = unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+                .and_then(|a| a.GetDesc1())
+        }
+        .map(|d| format!("{:04x}:{:04x}", d.VendorId, d.DeviceId))
+        .unwrap();
+        println!("card {card}");
+        assert!(var("LARP_COMPILE_CARD").is_empty() || var("LARP_COMPILE_CARD") == card, "not the card asked for: {card}");
+        crate::descriptor::host::probe_view_limit();
+        let only: Vec<String> = var("LARP_COMPILE_ONLY").split(',').filter(|v| !v.is_empty()).map(str::to_owned).collect();
+        let computes_only = var("LARP_COMPILE_STAGES") == "compute";
+        let from = var("LARP_COMPILE_FROM").parse::<usize>().unwrap_or(0);
+        let shard = var("LARP_COMPILE_SHARD");
+        let (index, of) = shard.split_once('/').map_or((0, 1), |(i, n)| (i.parse().unwrap(), n.parse().unwrap()));
+        let (list, _) = parse(&std::fs::read(dir.join(FILE)).unwrap());
+        let with_variant = quads();
+        let target_sets: HashSet<String> = list
+            .iter()
+            .filter(|l| with_variant.contains(&l.key()))
+            .filter_map(|l| Some(l.graphics()?.target_set()))
+            .collect();
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let mut stored = ListedShaders::new(&bytes);
+        let mut out = std::io::stdout();
+        let [mut made, mut on_disk, mut refused] = [0usize; 3];
+        for (at, l) in list.iter().enumerate().filter(|(i, _)| i / 32 % of == index).skip_while(|(i, _)| *i < from) {
+            let compute = l.shaders.iter().any(|(stage, _)| *stage == "compute");
+            if (computes_only && !compute) || (!only.is_empty() && !l.shaders.iter().any(|(_, h)| only.contains(h))) {
+                continue;
+            }
+            let Some(shaders) = l.shaders.iter().map(|(stage, h)| stored.resolve(stage, h)).collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let named = l.shaders.iter().map(|(stage, h)| format!("{stage}:{h}")).collect::<Vec<_>>().join("+");
+            let graphics = l.graphics();
+            let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+            for quad in [false, true] {
+                if quad && !variant {
+                    continue;
+                }
+                writeln!(out, "making {at} {named} quad={quad}").unwrap();
+                out.flush().unwrap();
+                let (pipeline, passed) = crate::pipeline::blobs::unless_on_disk(!compute, || {
+                    crate::pipeline::host::HostPipeline::new(&shaders, graphics.as_deref(), quad)
+                });
+                if passed {
+                    on_disk += 1;
+                } else if pipeline.is_some() {
+                    made += 1;
+                } else {
+                    // SAFETY: a plain call on the live device.
+                    if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
+                        panic!("device lost at {at} {named} quad={quad}: {e}");
+                    }
+                    refused += 1;
+                    writeln!(out, "refused {at} {named} quad={quad}").unwrap();
+                }
+            }
+        }
+        writeln!(out, "done made={made} on_disk={on_disk} refused={refused} of={}", list.len()).unwrap();
+    }
+
     /// Every listed pixel program with a kill whose killed lanes go on with their quad, in
     /// both forms (`LARP_NO_LIVE_QUADS`): as the translator makes it by default, where the
     /// kill asks the quad's four lanes (`isHelperLane`, `QuadReadLaneAt`) or every lane

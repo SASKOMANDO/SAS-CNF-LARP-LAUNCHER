@@ -9464,8 +9464,14 @@ impl<'a> Lower<'a> {
     /// host wave on its own; a program with an indirect exit, whose per-lane regions are not
     /// known), or where the retry failed ([`with_split_joins`]), each lane keeps its own
     /// descriptor and the handle is non-uniform (`NonUniformResourceIndex`).
+    ///
+    /// On an AMD host the joins count as alike, as before this rule: the driver's shader
+    /// compiler crashes on what it makes of compute program `c1eee35dbc50a9ef` in waves of 64
+    /// (`amdxc64.dll`, read of 0x8, driver 32.0.32029.2010, RX 9070 XT; larp-amd issues 322,
+    /// 325, 330 and 337), taken wave-wide and as each lane's own alike, and the game ends while
+    /// its pipelines are made.
     fn split_join(&self, src: &Source) -> Result<bool, Why> {
-        if self.joined_alike(src) {
+        if host_is_amd() || self.joined_alike(src) {
             return Ok(false);
         }
         let widenable = matches!(self.x.native.io, StageIo::Cs(_))
