@@ -1,8 +1,9 @@
 //! The launcher's window, drawn by us (GDI+ for shapes and artwork, GDI for
 //! ClearType text) in the SAS look: matte dark panels, 1px hairlines and the
-//! flag's red as the accent. Three tabs: PLAY (the artwork, a summary and
-//! LAUNCH), SETTINGS (the package's and the game's options, a page each) and
-//! CONTROLS (the keyboard and mouse tables, [`controls_tab`]).
+//! flag's red as the accent. Four tabs: PLAY (the artwork, a summary and
+//! LAUNCH), SETTINGS (the package's and the game's options, a page each),
+//! CONTROLS (the keyboard and mouse tables, [`controls_tab`]) and UPDATES
+//! (new versions and what they changed, [`updates_tab`]).
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -25,9 +26,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use larp_game::settings::{self as game, Page as GamePage, When};
 
 use crate::ini::Ini;
+use crate::update::{self, Release};
 
 #[path = "controls_tab.rs"]
 mod controls_tab;
+#[path = "updates_tab.rs"]
+mod updates_tab;
 
 const MOUSE_LEAVE: u32 = 0x2a3;
 
@@ -92,8 +96,12 @@ const RAIL_H: i32 = 36;
 const VISIBLE: usize = ((DOCK_Y - ROW_Y) / ROW_H) as usize;
 
 const LAUNCH: [i32; 4] = [896, 587, 228, 46];
-const TABS: [(Tab, &str, [i32; 4]); 3] =
-    [(Tab::Play, "PLAY", [192, 0, 114, 46]), (Tab::Settings, "SETTINGS", [306, 0, 124, 46]), (Tab::Controls, "CONTROLS", [430, 0, 124, 46])];
+const TABS: [(Tab, &str, [i32; 4]); 4] = [
+    (Tab::Play, "PLAY", [192, 0, 114, 46]),
+    (Tab::Settings, "SETTINGS", [306, 0, 124, 46]),
+    (Tab::Controls, "CONTROLS", [430, 0, 124, 46]),
+    (Tab::Updates, "UPDATES", [554, 0, 124, 46]),
+];
 const MINIMIZE: [i32; 4] = [1064, 0, 44, 46];
 const CLOSE: [i32; 4] = [1108, 0, 44, 46];
 /// The PLAY tab's summary strip: four cells.
@@ -105,10 +113,11 @@ enum Tab {
     Play,
     Settings,
     Controls,
+    Updates,
 }
 
 impl Tab {
-    const ALL: [Tab; 3] = [Tab::Play, Tab::Settings, Tab::Controls];
+    const ALL: [Tab; 4] = [Tab::Play, Tab::Settings, Tab::Controls, Tab::Updates];
 
     fn step(self, by: i32) -> Tab {
         let i = Self::ALL.iter().position(|&t| t == self).unwrap_or(0) as i32;
@@ -127,6 +136,9 @@ enum File {
     Console,
     /// Menyoo DX12's `bin\dxgi.dll`: on, or put aside as `dxgi.dll.disabled`.
     Menyoo,
+    /// `sas-launcher.ini`: what only the launcher reads (the start
+    /// script refuses options it does not know, so not in `options.ini`).
+    Launcher,
 }
 
 #[derive(Clone)]
@@ -165,20 +177,25 @@ const DISPLAY: &[Row] = &[
     row(File::Options, "frame_rate", "Frame rate cap", "Frames a second the game aims for.", "The game's own is 30. It wins over the frame-rate cap of the F10 menu.", &[("30 (the game's own)", "30"), ("40", "40"), ("60", "60")], 2),
     row(File::Game, "borderless", "Borderless fullscreen", "The window over the whole monitor, without a frame.", "Alt+Enter switches it in the game too. Frame generation is smoothest here: in a framed window Windows may drop the generated frames.", OFF_ON, 1),
     row(File::Options, "direct_present", "Straight to the screen", "A picture larger than the screen skips the desktop.", "For 4K output on a 1440p screen: less input lag, and FreeSync and G-SYNC work. Turn it off if the screen loses its signal in borderless fullscreen.", OFF_ON, 1),
-    row(File::Game, "resolution", "Output resolution", "The size the game presents at (next start).", "The title makes its window and back buffers at this size once, at start. Default: the game's own, from its saved setting.", &[("Game default", "default"), ("3840 x 2160", "3840x2160"), ("2560 x 1440", "2560x1440"), ("1920 x 1080", "1920x1080"), ("1664 x 936", "1664x936"), ("1280 x 720", "1280x720")], 0),
+    row(File::Game, "resolution", "Output resolution", "The size the game presents at (next start).", "Default: the game's own, from its saved setting. Ultrawide: pick your monitor's own size, with borderless fullscreen on. If the game does not start, go back to Game default.", &[("Game default", "default"), ("3840 x 2160", "3840x2160"), ("Ultrawide 5120 x 1440 (32:9)", "5120x1440"), ("Ultrawide 3840 x 1600 (24:10)", "3840x1600"), ("Ultrawide 3440 x 1440 (21:9)", "3440x1440"), ("Ultrawide 2560 x 1080 (21:9)", "2560x1080"), ("2560 x 1440", "2560x1440"), ("1920 x 1080", "1920x1080"), ("1664 x 936", "1664x936"), ("1280 x 720", "1280x720")], 0),
     row(File::Game, "first_person", "First-person view", "The view from the character's eyes (V in game).", "On foot and driving. V switches it while playing.", OFF_ON, 0),
 ];
 
+/// Frame generation's two keys in the game's settings.ini, and Intel's as
+/// the second's value, which options.ini has instead ([`Package::xess`]).
+const GENERATION: &str = "frame_generation";
+const GENERATOR: &str = "frame_generator";
+const XESS: &str = "xess";
+
 const UPSCALING: &[Row] = &[
-    row(File::Game, "upscaler", "Upscaler", "What upscales the picture.", "NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), in place of the game's own (two thirds of the output size). Also in the F10 menu.", &[("Game's own", "default"), ("Off", "off"), ("NVIDIA DLSS", "dlss"), ("AMD FSR", "fsr")], 0),
-    row(File::Game, "upscaler_mode", "Upscaler mode", "Render size while DLSS or FSR upscales.", "Native renders at full size and only smooths the edges (FSR Native AA, DLAA). Quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333 of each side.", &[("Default", "default"), ("Native", "native"), ("Quality", "quality"), ("Balanced", "balanced"), ("Performance", "performance"), ("Ultra performance", "ultra performance")], 0),
-    row(File::Game, "frame_generation", "Frame generation", "Frames generated between the game's own.", "FSR generates one (2x); DLSS up to three (4x) on RTX 50. Needs DLSS or FSR as the upscaler. The performance panel (F9) shows the shown rate big and the game's own after it.", &[("Off", "off"), ("2x", "2x"), ("3x", "3x"), ("4x", "4x")], 0),
-    row(File::Game, "frame_generator", "Generated by", "DLSS frame generation or FSR's.", "Default: DLSS where the card offers it, else FSR.", &[("Default", "default"), ("NVIDIA DLSS", "dlss"), ("AMD FSR", "fsr")], 0),
-    row(File::Options, "fsr_fg_version", "FSR frame generation version", "Which FSR frame generation runs.", "Default: the newest the card offers, and 3.1 with AMD's swap chain. Try 3.1 on an RX 9000 whose picture with frame generation stays black.", &[("Newest", "default"), ("3.1", "3.1"), ("4.0", "4.0")], 0),
-    row(File::Options, "fg_proxy", "FSR frame generation pacing", "Who shows the generated frames.", "Auto: larp's, which has the lower input lag. AMD's own swap chain shows less ghosting at low frame rates, but holds the frames back longer: clearly more input lag.", &[("Auto", "auto"), ("AMD's swap chain", "on"), ("larp's", "off")], 0),
-    row(File::Options, "xess_fg", "Intel XeSS frame generation", "Intel's, in place of the one above.", "Runs on AMD, NVIDIA and Intel cards (2x; up to 4x on Arc). The first start with it downloads Intel's files once (77 MB, from github.com/intel/xess). Needs about 400 MB more video memory and can drop for a moment.", &[("Off", "off"), ("2x", "2"), ("3x (Arc)", "3"), ("4x (Arc)", "4")], 0),
+    row(File::Game, "upscaler", "Upscaler", "What upscales the picture.", "NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), in place of the game's own (two thirds of the output size). Automatic: DLSS where the card has it, else FSR. Frame generation, Intel's too, needs DLSS or FSR. Also in the F10 menu.", &[("Automatic", "default"), ("Game's own", "off"), ("NVIDIA DLSS", "dlss"), ("AMD FSR", "fsr")], 0),
+    row(File::Game, "upscaler_mode", "Upscaler mode", "Render size while DLSS or FSR upscales.", "Native renders at full size and only smooths the edges (FSR Native AA, DLAA). Ultra quality 0.75 (about 1080p for a 2560 x 1440 output), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333 of each side.", &[("Default", "default"), ("Native", "native"), ("Ultra quality", "ultra quality"), ("Quality", "quality"), ("Balanced", "balanced"), ("Performance", "performance"), ("Ultra performance", "ultra performance")], 0),
+    row(File::Game, "frame_generation", "Frame generation", "Frames generated between the game's own.", "FSR generates one (2x), and Intel XeSS too (up to three, 4x, on Arc); DLSS up to three on RTX 50. Needs DLSS or FSR as the upscaler. The performance panel (F9) shows the shown rate big and the game's own after it.", &[("Off", "off"), ("2x", "2x"), ("3x", "3x"), ("4x", "4x")], 0),
+    row(File::Game, "frame_generator", "Generated by", "DLSS, FSR or Intel XeSS.", "Default: DLSS where the card offers it, else FSR. Intel XeSS runs on AMD, NVIDIA and Intel cards. The first start with it downloads Intel's files once (77 MB, from github.com/intel/xess), and it needs about 400 MB more video memory. While it is chosen, F10 cannot change frame generation.", &[("Default", "default"), ("NVIDIA DLSS", "dlss"), ("AMD FSR", "fsr"), ("Intel XeSS", "xess")], 0),
+    row(File::Options, "fsr_fg_version", "FSR frame generation version", "Which FSR frame generation runs.", "Default: 3.1 with AMD's swap chain, and the newest the card offers with larp's pacing. 4.0 counts only with larp's pacing: with AMD's it can crash the card.", &[("Default", "default"), ("3.1", "3.1"), ("4.0", "4.0")], 0),
+    row(File::Options, "fg_proxy", "FSR frame generation pacing", "Who shows the generated frames.", "Auto: AMD's own swap chain, which shows less ghosting at low frame rates and works with Anti-Lag 2. larp's has less input lag.", &[("Auto", "auto"), ("AMD's swap chain", "on"), ("larp's", "off")], 0),
     row(File::Options, "swap_buffers", "Swap chain buffers", "Pictures queued for the screen.", "Auto: 2 with AMD's or Intel's frame generation swap chain, else 3. Try 3 if frame generation stutters.", &[("Auto", "auto"), ("2", "2"), ("3", "3"), ("4", "4")], 0),
-    row(File::Options, "fg_hudless", "Frame generation without the HUD", "The HUD kept out of generated frames.", "Off by default: one report links it to a crash at a cutscene.", OFF_ON, 0),
+    row(File::Options, "fg_hudless", "Frame generation without the HUD", "The HUD kept out of generated frames.", "The minimap, markers and text stay still when you turn. Turn it off if a cutscene crashes with frame generation on.", OFF_ON, 1),
     row(File::Game, "antilag2", "AMD Anti-Lag 2", "The driver starts each frame as late as it can.", "Less input lag on AMD Radeon RX 5000 or newer (Adrenalin 24.7.1+). Costs some fps where the card is the limit. Works with FSR frame generation through AMD's swap chain; pauses with the others.", OFF_ON, 0),
     row(File::Game, "reflex", "NVIDIA Reflex", "Less input lag on NVIDIA cards.", "Default leaves the layer's own choice.", &[("Default", "default"), ("Off", "off"), ("On", "on"), ("Boost", "boost")], 0),
 ];
@@ -187,24 +204,25 @@ const PERFORMANCE: &[Row] = &[
     row(File::Options, "pipeline_wait", "Pipeline wait", "How long a frame may wait for a new pipeline.", "Full waits until every pipeline is made (no missing effects). 8 or 4 ms caps the wait against stutter: an effect may be missing for a frame.", &[("Full", "full"), ("8 ms", "8"), ("4 ms", "4")], 0),
     row(File::Options, "pipeline_hold", "Start waits for", "What the first screen waits for.", "All: every shader the game made before. Drawn: only those drawn in earlier sessions, so the menu comes sooner and the rest is built while you play.", &[("All shaders", "all"), ("Drawn before", "drawn")], 0),
     row(File::Options, "cpu_cores", "CPU cores", "Where the game's threads run.", "Fast: the faster cores, or those with the larger cache. Free: Windows places the threads; try it against stutter.", &[("Fast cores", "fast"), ("Free", "free")], 0),
-    row(File::Options, "compile_threads", "Shader compile threads", "Threads for the shader compile at the first start.", "Max uses every CPU thread: the 20 to 30 minute compile goes faster, the PC is busier meanwhile.", &[("Default", "default"), ("Max", "max")], 0),
+    row(File::Options, "compile_threads", "Shader compile threads", "Threads for the shader compile at the first start.", "Default: at most 8 on AMD cards. Max uses every CPU thread: the compile goes faster, the PC is busier meanwhile. Go back to Default if the game crashes while the shaders are prepared.", &[("Default", "default"), ("Max", "max")], 0),
     row(File::Options, "stream_budget", "Stream budget", "Video memory for streamed textures and geometry.", "Lower than the game's own (6236 MB as Series X) for a card whose memory fills (the VRAM row of F9). Too low and textures load and drop in turn.", &[("Game default", "default"), ("5000 MB", "5000"), ("4000 MB", "4000"), ("3000 MB", "3000"), ("2000 MB", "2000")], 0),
     row(File::Game, "texture_detail", "Texture detail", "Texture levels dropped to save video memory.", "Full keeps the game's; one or two levels down for cards with less memory.", &[("Default", "default"), ("Full", "full"), ("1 level down", "1 level down"), ("2 levels down", "2 levels down")], 0),
 ];
 
 const FIXES: &[Row] = &[
-    row(File::Options, "heap_first_lane", "AMD crash fix", "Against 'device removed' on RX 6000.", "Auto: on for RX 6000 only. On RX 7000/9000 leave it on Auto. A change compiles all shaders again (20 to 30 minutes).", &[("Auto", "default"), ("On", "on"), ("Off", "off")], 0),
+    row(File::Options, "heap_first_lane", "AMD crash fix", "Against 'device removed' on AMD cards.", "Auto: on for every AMD card. A change compiles all shaders again (20 to 30 minutes).", &[("Auto", "default"), ("On", "on"), ("Off", "off")], 0),
     row(File::Options, "heap_nonuniform", "RX 6000 compute fix", "Single compute shaders read each thread's texture.", "Auto: on for RX 6000 only.", &[("Auto", "default"), ("Off", "off")], 0),
     row(File::Options, "no_live_quads", "World entry crash fix", "Against a crash seconds after entering the world.", "Auto: on AMD, the shaders named in crash reports are translated in a safer form, and with GPU crash data on a crash adds its own. A change compiles the shaders again.", &[("Auto", "default"), ("Off", "off")], 0),
     row(File::Options, "amd_leave_out", "RX 9000 crash fix", "Against crashes in the gun shop and cutscenes.", "Auto: one shader is left out on RX 9000 only. On: also on RX 7000.", &[("Auto", "default"), ("On", "on"), ("Off", "off")], 0),
     row(File::Options, "wave_lanes", "Shader wave width", "The wave width shaders are made for.", "Try 32 on an RX 9000 whose picture stays black. A change compiles all shaders again.", &[("Auto", "default"), ("32", "32"), ("64", "64")], 0),
     row(File::Options, "gpu_debug", "GPU crash data", "Logs where the card was when it crashed.", "A crash is also learned from: the next start makes that shader safer (AMD). larp-amd measured no loss of speed.", OFF_ON, 1),
-    row(File::Options, "game_taa", "Game's anti-aliasing", "The game's own, while FSR, XeSS or DLSS upscales.", "Auto: off, the upscaler smooths the edges. Keep: try it when lights or shadows flicker.", &[("Auto", "auto"), ("Keep", "keep")], 0),
+    row(File::Options, "game_taa", "Game's anti-aliasing", "The game's own, while FSR, XeSS or DLSS upscales.", "On: thin lines stay smooth and the picture does not flicker. Off: only the upscaler smooths the edges, as before larp-amd 4.6.", &[("Off", "auto"), ("On", "keep")], 1),
 ];
 
 const EXTRAS: &[Row] = &[
     row(File::Options, KBM, "Keyboard & mouse support", "Which layer turns keys and mouse into the pad.", "SAS: per-vehicle key tables (CONTROLS tab), camera, aim and scope sensitivity, looking around in cars. Darner: the package's other layer (one sensitivity, keys from bindings.ini). Off: a controller only.", KBM_VALUES, 1),
     row(File::Menyoo, "menyoo", "Menyoo trainer (F7)", "Menyoo DX12 by joeplenty (MIT licence).", "Its menu opens with F7. Off puts its dxgi.dll aside; its settings in bin\\menyooStuff stay.", OFF_ON, 1),
+    row(File::Options, "prompts", "Button prompts", "The buttons the game shows in its hints.", "Auto: your keys with keyboard and mouse, PlayStation symbols while a PlayStation pad is connected, else Xbox buttons.", &[("Auto", "auto"), ("Keyboard keys", "keys"), ("PlayStation", "playstation"), ("Xbox", "xbox")], 0),
     row(File::Options, "mouse_jiggle", "Car camera hold", "In cars the stick is nudged so the camera stays.", "On: the camera does not swing back behind the car while you look around with the mouse. On foot the game is told you look instead.", OFF_ON, 1),
     row(File::Options, "phone_apps", "Phone web apps", "YouTube, DuckDuckGo and TikTok on the in-game phone.", "More tiles on the phone's home screen. Mouse: cursor, left click, wheel scrolls, right click, Ctrl or Backspace goes back, Esc closes. Pad: left stick, A, B, right stick, X search, Y play and pause. Needs Microsoft Edge WebView2 (part of Windows).", OFF_ON, 1),
     row(File::Options, "audio_reverb", "Audio reverb", "The game's convolution reverb.", "Off against crackling from TVs and phone calls on some PCs.", OFF_ON, 1),
@@ -304,7 +322,7 @@ fn pages() -> &'static [SettingsPage] {
 
 /// The buttons under the last page's rows.
 const BUTTONS: [(&str, [i32; 4]); 3] =
-    [("OPEN LOGS FOLDER", [260, 378, 274, 40]), ("OPEN PACKAGE FOLDER", [551, 378, 274, 40]), ("SET GAME FOLDER", [842, 378, 274, 40])];
+    [("OPEN LOGS FOLDER", [260, 428, 274, 40]), ("OPEN PACKAGE FOLDER", [551, 428, 274, 40]), ("SET GAME FOLDER", [842, 428, 274, 40])];
 const BUTTONS_PAGE: usize = 6;
 /// Sets the page's options back to the launcher's defaults.
 const RESET_PAGE: [i32; 4] = [976, 58, 140, 28];
@@ -321,6 +339,9 @@ enum Hot {
     ResetPage,
     Cell(usize),
     Launch,
+    Update,
+    /// The UPDATES tab's switch.
+    Look,
 }
 
 /// Decoded GDI+ bitmaps kept for the process's life.
@@ -420,6 +441,8 @@ struct Package {
     root: PathBuf,
     options: Ini,
     game: Ini,
+    /// The launcher's own file.
+    own: Ini,
     console_s: bool,
     game_dir: Option<PathBuf>,
     menyoo: Menyoo,
@@ -456,18 +479,61 @@ impl Package {
         } else {
             Menyoo::Missing
         };
-        Self { root, options, game, console_s, game_dir, menyoo }
+        let own = Ini::load(&root.join("sas-launcher.ini"));
+        Self { root, options, game, own, console_s, game_dir, menyoo }
+    }
+
+    /// How often Intel XeSS shows each frame, while it generates (options.ini
+    /// has it: it is chosen at the game's start, not in its settings).
+    fn xess(&self) -> Option<String> {
+        self.options.get("xess_fg").filter(|v| matches!(v.as_str(), "2" | "3" | "4"))
+    }
+
+    /// The rows "Frame generation" and "Generated by", which XeSS shares with
+    /// DLSS and FSR: what they show, in their own words.
+    fn generation(&self) -> (String, String) {
+        if let Some(times) = self.xess() {
+            return (format!("{times}x"), XESS.to_owned());
+        }
+        let get = |key: &str, none: &str| self.game.get(key).unwrap_or_else(|| none.to_owned());
+        let times = get(GENERATION, "off");
+        // Switched off, XeSS stays the one chosen.
+        let generator = if times == "off" && self.own.get(GENERATOR).as_deref() == Some(XESS) { XESS.to_owned() } else { get(GENERATOR, "default") };
+        (times, generator)
+    }
+
+    /// Writes both, and an upscaler they can work with; whether that one changed.
+    fn set_generation(&mut self, times: &str, generator: &str) -> std::io::Result<bool> {
+        let xess = generator == XESS;
+        self.game.set(GENERATION, times);
+        // With XeSS, what generates if Intel's files do not come.
+        self.game.set(GENERATOR, if xess { "default" } else { generator });
+        let upscaler = times != "off" && self.game.get("upscaler").as_deref() == Some("off");
+        if upscaler {
+            self.game.set("upscaler", "default");
+        }
+        self.options.set("xess_fg", if xess { times.trim_end_matches('x') } else { "off" });
+        self.game.save()?;
+        self.options.save()?;
+        if xess != (self.own.get(GENERATOR).as_deref() == Some(XESS)) {
+            self.own.set(GENERATOR, if xess { XESS } else { "default" });
+            self.own.save()?;
+        }
+        std::io::Result::Ok(upscaler)
     }
 
     /// The index of `row`'s current value.
     fn current(&self, row: &Row) -> usize {
         let value = match row.file {
+            File::Game if row.key == GENERATION => Some(self.generation().0),
+            File::Game if row.key == GENERATOR => Some(self.generation().1),
             File::Options if row.key == KBM => self
                 .options
                 .get(KBM)
                 .or_else(|| (self.options.get("darner_mouse").as_deref() == Some("on")).then(|| "darner".to_owned())),
             File::Options => self.options.get(row.key),
             File::Game => self.game.get(row.key),
+            File::Launcher => self.own.get(row.key),
             File::Console => Some(if self.console_s { "s" } else { "x" }.to_owned()),
             File::Menyoo => Some(if self.menyoo == Menyoo::On { "on" } else { "off" }.to_owned()),
         };
@@ -478,6 +544,21 @@ impl Package {
     fn set(&mut self, row: &Row, at: usize) -> String {
         let Some(&(shown, value)) = row.values.get(at) else { return String::new() };
         let written = match row.file {
+            File::Game if row.key == GENERATION || row.key == GENERATOR => {
+                let (times, generator) = self.generation();
+                // XeSS chosen is XeSS wanted: it goes on with it.
+                let (times, generator) = match value {
+                    _ if row.key == GENERATION => (value, generator.as_str()),
+                    XESS if times == "off" => ("2x", value),
+                    _ => (times.as_str(), value),
+                };
+                let (times, generator) = (times.to_owned(), generator.to_owned());
+                self.set_generation(&times, &generator).map(|upscaler| {
+                    let more = if upscaler { "; the upscaler is now Automatic, which it needs" } else { "" };
+                    let on = if row.key == GENERATOR && value == XESS { format!("{times}, ") } else { String::new() };
+                    format!("{on}for the next start{more}")
+                })
+            }
             File::Options => {
                 self.options.set(row.key, value);
                 if row.key == KBM {
@@ -488,6 +569,10 @@ impl Package {
             File::Game => {
                 self.game.set(row.key, value);
                 self.game.save().map(|()| "the game's settings.ini".to_owned())
+            }
+            File::Launcher => {
+                self.own.set(row.key, value);
+                self.own.save().map(|()| "sas-launcher.ini".to_owned())
             }
             File::Console => {
                 self.console_s = value == "s";
@@ -509,6 +594,7 @@ impl Package {
             }
         };
         match written {
+            std::io::Result::Ok(how) if row.key == GENERATION || row.key == GENERATOR => format!("{}: {shown}  (saved, {how})", row.label),
             std::io::Result::Ok(file) => format!("{}: {shown}  (saved to {file})", row.label),
             Err(e) => format!("{}: not saved ({e})", row.label),
         }
@@ -537,6 +623,22 @@ impl Package {
     }
 }
 
+/// A newer version, from its being found to the launcher's new start.
+enum Update {
+    NotAsked,
+    Asking,
+    /// There is none.
+    Newest,
+    /// GitHub could not be asked: why.
+    NoAnswer(String),
+    /// It is out.
+    Ready(Release),
+    /// It comes: the bytes so far.
+    Loading(Release, u64),
+    /// The package's files are being replaced: the launcher must not close.
+    Installing,
+}
+
 struct State {
     tab: Tab,
     page: usize,
@@ -548,6 +650,9 @@ struct State {
     open: Option<OpenDropdown>,
     status: String,
     package: Option<Package>,
+    update: Update,
+    /// What the versions after this one changed.
+    news: Vec<update::Notes>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -719,6 +824,23 @@ impl Canvas {
         }
     }
 
+    /// The height of `text` broken into lines of width `w`.
+    fn text_height(&self, text: &str, w: i32, size: i32, weight: i32) -> i32 {
+        let mut rect = RECT { left: 0, top: 0, right: px(w), bottom: 0 };
+        let mut line = wide(text);
+        line.pop();
+        // SAFETY: a font of ours, restored and deleted; `line` has `line.len()` UTF-16 units.
+        unsafe {
+            let font = CreateFontW(-px(size), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+            let old = SelectObject(self.dc, font);
+            DrawTextW(self.dc, line.as_mut_ptr(), line.len() as i32, &mut rect, DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+            SelectObject(self.dc, old);
+            DeleteObject(font);
+        }
+        let dpi = DPI.load(Ordering::Relaxed) as i32;
+        (rect.bottom * 96 + dpi - 1) / dpi
+    }
+
     fn text(&self, text: &str, at: [i32; 4], size: i32, weight: i32, rgb: u32, format: DRAW_TEXT_FORMAT) {
         let [x, y, w, h] = at.map(px);
         let mut rect = RECT { left: x, top: y, right: x + w, bottom: y + h };
@@ -757,6 +879,10 @@ fn draw_top_bar(c: &Canvas, s: &State) {
             }
             c.text(label, at, 12, 600, if hot { INK } else { DIM }, LINE | DT_CENTER);
         }
+        // A newer version is out.
+        if tab == Tab::Updates && matches!(s.update, Update::Ready(_)) {
+            c.round_argb([at[0] + at[2] - 22, 15, 8, 8], 4, 0xff00_0000 | ACCENT);
+        }
         c.line_argb(at[0] + at[2], 0, at[0] + at[2], TOP_H, 1.0, HAIRLINE_SOFT_ARGB);
     }
     c.text("KEYBOARD & MOUSE  \u{00b7}  LARP-AMD", [700, 0, 350, TOP_H], 10, 700, FAINT, LINE | DT_RIGHT);
@@ -773,6 +899,7 @@ fn draw_top_bar(c: &Canvas, s: &State) {
 /// What the LAUNCH button says and whether it starts the game.
 fn launch_state(s: &State) -> (&'static str, bool) {
     match &s.package {
+        _ if matches!(s.update, Update::Loading(..) | Update::Installing) => ("UPDATING", false),
         None => ("NOT IN PACKAGE", false),
         Some(p) if p.game_dir.is_none() => ("SET GAME FOLDER", true),
         Some(_) => ("LAUNCH", true),
@@ -869,7 +996,7 @@ fn draw_play(c: &Canvas, s: &State, a: &Assets) {
                 (
                     "UPSCALING",
                     format!("{upscaler}  \u{00b7}  {}", get(UPSCALING, "upscaler_mode")),
-                    if fg == "Off" { "Frame generation off".to_owned() } else { format!("Frame generation {fg}") },
+                    if fg == "Off" { "Frame generation off".to_owned() } else if p.xess().is_some() { format!("Frame generation {fg} (XeSS)") } else { format!("Frame generation {fg}") },
                     "Configure \u{203a}",
                 ),
                 (
@@ -898,6 +1025,21 @@ fn draw_play(c: &Canvas, s: &State, a: &Assets) {
     }
 }
 
+/// An OFF / ON switch; `on`: it can be used.
+fn switch(c: &Canvas, seg: [i32; 4], set: bool, on: bool, hot: bool) {
+    let (half, seg_h) = (seg[2] / 2, seg[3]);
+    let border = if !on { HAIRLINE_SOFT_ARGB } else if hot { BORDER_HOT_ARGB } else { BORDER_CRISP_ARGB };
+    c.slate_panel(seg, INPUT_BG_ARGB, border);
+    if set {
+        c.fill_rect_argb([seg[0] + half, seg[1] + 1, half - 1, seg_h - 2], if on { 0xff00_0000 | ACCENT } else { 0xff2a2d35 });
+    } else {
+        c.fill_rect_argb([seg[0] + 1, seg[1] + 1, half - 1, seg_h - 2], if on { 0xff222733 } else { 0xff161922 });
+    }
+    c.line_argb(seg[0] + half, seg[1] + 1, seg[0] + half, seg[1] + seg_h - 1, 1.0, HAIRLINE_ARGB);
+    c.text("OFF", [seg[0], seg[1], half, seg_h], 10, 700, if on && !set { INK } else { FAINT }, LINE | DT_CENTER);
+    c.text("ON", [seg[0] + half, seg[1], half, seg_h], 10, 700, if on && set { INK_DARK } else { FAINT }, LINE | DT_CENTER);
+}
+
 fn draw_row(c: &Canvas, s: &State, i: usize, row: &Row) {
     let [x, y, w, h] = row_rect(i, s.scroll);
     let p = s.package.as_ref();
@@ -914,20 +1056,7 @@ fn draw_row(c: &Canvas, s: &State, i: usize, row: &Row) {
     c.text(sub, [x + 2, y + 27, w - BOX_W - 20, 18], 11, 400, if on { DIM } else { FAINT }, LINE);
     let current = p.map_or(row.fallback, |p| p.current(row));
     if is_switch(row) {
-        let set = current == 1;
-        let (seg_w, seg_h) = (96, 26);
-        let seg = [x + w - seg_w, y + (h - seg_h) / 2, seg_w, seg_h];
-        let half = seg_w / 2;
-        let border = if !on { HAIRLINE_SOFT_ARGB } else if hot { BORDER_HOT_ARGB } else { BORDER_CRISP_ARGB };
-        c.slate_panel(seg, INPUT_BG_ARGB, border);
-        if set {
-            c.fill_rect_argb([seg[0] + half, seg[1] + 1, half - 1, seg_h - 2], if on { 0xff00_0000 | ACCENT } else { 0xff2a2d35 });
-        } else {
-            c.fill_rect_argb([seg[0] + 1, seg[1] + 1, half - 1, seg_h - 2], if on { 0xff222733 } else { 0xff161922 });
-        }
-        c.line_argb(seg[0] + half, seg[1] + 1, seg[0] + half, seg[1] + seg_h - 1, 1.0, HAIRLINE_ARGB);
-        c.text("OFF", [seg[0], seg[1], half, seg_h], 10, 700, if on && !set { INK } else { FAINT }, LINE | DT_CENTER);
-        c.text("ON", [seg[0] + half, seg[1], half, seg_h], 10, 700, if on && set { INK_DARK } else { FAINT }, LINE | DT_CENTER);
+        switch(c, [x + w - 96, y + (h - 26) / 2, 96, 26], current == 1, on, hot);
     } else {
         let bx = [x + w - BOX_W, y + (h - 30) / 2, BOX_W, 30];
         let bg = if !on {
@@ -993,6 +1122,7 @@ fn draw_settings(c: &Canvas, s: &State) {
             File::Options => "options.ini",
             File::Game => "settings.ini (also F10 in game)",
             File::Console => "launcher.ini",
+            File::Launcher => "sas-launcher.ini",
             File::Menyoo => "bin\\dxgi.dll",
         };
         c.line_argb(20, 512, 206, 512, 1.0, HAIRLINE_SOFT_ARGB);
@@ -1076,6 +1206,7 @@ fn draw(c: &Canvas, s: &State) {
         Tab::Play => draw_play(c, s, a),
         Tab::Settings => draw_settings(c, s),
         Tab::Controls => controls_tab::draw(c),
+        Tab::Updates => updates_tab::draw(c, s),
     }
     draw_dock(c, s);
     draw_top_bar(c, s);
@@ -1083,6 +1214,24 @@ fn draw(c: &Canvas, s: &State) {
         draw_dropdown_popup(c, drop);
     }
     c.stroke_round_argb([0, 0, WIDTH - 1, HEIGHT - 1], 0, 1.0, 0xff292d36);
+}
+
+/// The whole window into `memory`.
+fn picture(memory: HDC, s: &State) {
+    // SAFETY: a live device context with room for the window; a brush and a canvas of ours.
+    unsafe {
+        let night = CreateSolidBrush(colour(NIGHT_RGB));
+        FillRect(memory, &RECT { left: 0, top: 0, right: px(WIDTH), bottom: px(HEIGHT) }, night);
+        DeleteObject(night);
+        SetBkMode(memory, TRANSPARENT as i32);
+        let mut graphics = null_mut();
+        if GdipCreateFromHDC(memory, &mut graphics) == Ok {
+            GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+            GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
+            draw(&Canvas { graphics, dc: memory }, s);
+            GdipDeleteGraphics(graphics);
+        }
+    }
 }
 
 fn paint(window: HWND) {
@@ -1094,18 +1243,7 @@ fn paint(window: HWND) {
         let memory = CreateCompatibleDC(dc);
         let bitmap = CreateCompatibleBitmap(dc, w, h);
         let old = SelectObject(memory, bitmap);
-        let night = CreateSolidBrush(colour(NIGHT_RGB));
-        FillRect(memory, &RECT { left: 0, top: 0, right: w, bottom: h }, night);
-        DeleteObject(night);
-        SetBkMode(memory, TRANSPARENT as i32);
-        let mut graphics = null_mut();
-        if GdipCreateFromHDC(memory, &mut graphics) == Ok {
-            GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
-            GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
-            let canvas = Canvas { graphics, dc: memory };
-            with(|s| draw(&canvas, s));
-            GdipDeleteGraphics(graphics);
-        }
+        with(|s| picture(memory, s));
         BitBlt(dc, 0, 0, w, h, memory, 0, 0, SRCCOPY);
         SelectObject(memory, old);
         DeleteObject(bitmap);
@@ -1159,6 +1297,7 @@ fn under(s: &State, x: i32, y: i32) -> Option<Hot> {
             }
             shown_rows(s).find(|&i| inside(row_rect(i, s.scroll), x, y)).map(Hot::Row)
         }
+        Tab::Updates => updates_tab::under(s, x, y),
         _ => None,
     }
 }
@@ -1166,6 +1305,7 @@ fn under(s: &State, x: i32, y: i32) -> Option<Hot> {
 fn switch_tab(window: HWND, tab: Tab) {
     with(|s| {
         s.tab = tab;
+        s.scroll = 0;
         s.open = None;
         s.hot = None;
     });
@@ -1198,7 +1338,122 @@ fn run_cmd(root: &Path, name: &str) -> std::io::Result<()> {
         .map(drop)
 }
 
+/// Asks GitHub, on a thread of its own, whether a newer version is out:
+/// at the start if the player did not switch it off, or because of a click
+/// (`clicked`). No answer is no news: the launcher works without one.
+fn look_for_update(window: HWND, clicked: bool) {
+    let asking = with(|s| {
+        let wanted = s.package.as_ref().is_some_and(|p| clicked || p.current(&updates_tab::LOOK) == 1);
+        let free = matches!(s.update, Update::NotAsked | Update::Newest | Update::NoAnswer(_));
+        if wanted && free {
+            s.update = Update::Asking;
+        }
+        wanted && free
+    });
+    if asking != Some(true) {
+        return;
+    }
+    again(window);
+    let window = window as usize;
+    std::thread::spawn(move || {
+        let answer = update::check();
+        with(|s| match answer {
+            std::result::Result::Ok((Some(release), news)) => {
+                s.status = format!("Version {} is out: the UPDATES tab installs it with one click.", release.version);
+                s.update = Update::Ready(release);
+                s.news = news;
+            }
+            std::result::Result::Ok((None, _)) => s.update = Update::Newest,
+            Err(e) => s.update = Update::NoAnswer(e.to_string()),
+        });
+        again(window as HWND);
+    });
+}
+
+/// Downloads and installs the version found, then starts the new launcher
+/// in this one's place.
+fn start_update(window: HWND) {
+    let Some((release, root)) = with(|s| {
+        let root = s.package.as_ref()?.root.clone();
+        match std::mem::replace(&mut s.update, Update::NotAsked) {
+            Update::Ready(release) => {
+                s.update = Update::Loading(release.clone(), 0);
+                s.open = None;
+                s.hot = None;
+                s.status = format!("Downloading version {} ({} MB). The launcher starts again by itself.", release.version, release.size.div_ceil(1 << 20));
+                Some((release, root))
+            }
+            other => {
+                s.update = other;
+                None
+            }
+        }
+    })
+    .flatten() else {
+        return;
+    };
+    again(window);
+    let window = window as usize;
+    std::thread::spawn(move || {
+        let window = window as HWND;
+        let mut shown = 0;
+        let mut progress = |came: u64| {
+            let part = came * 100 / release.size.max(1);
+            if part != shown {
+                shown = part;
+                with(|s| {
+                    if let Update::Loading(_, at) = &mut s.update {
+                        *at = came;
+                    }
+                });
+                again(window);
+            }
+        };
+        let mut installing = || {
+            with(|s| {
+                s.update = Update::Installing;
+                s.open = None;
+            });
+            status(window, "Installing. The launcher starts again in a moment.");
+        };
+        let done = update::update(&release, &root, &mut progress, &mut installing);
+        let said = match done {
+            std::result::Result::Ok(()) => {
+                let exe = root.join("sas-launcher.exe");
+                match std::process::Command::new(&exe).arg(UPDATED).current_dir(&root).spawn() {
+                    std::io::Result::Ok(_) => {
+                        with(|s| s.update = Update::Newest);
+                        // SAFETY: our window, closed on its own thread.
+                        unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+                        return;
+                    }
+                    Err(e) => {
+                        with(|s| s.update = Update::Newest);
+                        format!("Version {} is installed. Close the launcher and start it again ({e}).", release.version)
+                    }
+                }
+            }
+            Err(e) => {
+                with(|s| s.update = Update::Ready(release));
+                format!("Not updated: {e:#}.")
+            }
+        };
+        status(window, &said);
+    });
+}
+
+/// Given to the launcher an update starts.
+const UPDATED: &str = "--updated";
+
+/// Whether the package's files are being replaced.
+fn installing() -> bool {
+    with(|s| matches!(s.update, Update::Installing)).unwrap_or(false)
+}
+
 fn launch(window: HWND) {
+    if !with(|s| launch_state(s).1).unwrap_or(false) {
+        return;
+    }
     let Some((root, has_game, series_s)) = with(|s| s.package.as_ref().map(|p| (p.root.clone(), p.game_dir.is_some(), p.console_s))).flatten() else {
         return;
     };
@@ -1254,6 +1509,9 @@ fn reset_page(window: HWND) {
 }
 
 fn choose(window: HWND, row_i: usize, at: usize) {
+    if installing() {
+        return;
+    }
     let said = with(|s| {
         let row = pages()[s.page].rows.get(row_i)?;
         let p = s.package.as_mut()?;
@@ -1266,6 +1524,9 @@ fn choose(window: HWND, row_i: usize, at: usize) {
 }
 
 fn pressed(window: HWND, hot: Hot) {
+    if installing() && hot != Hot::Minimize {
+        return;
+    }
     match hot {
         Hot::Tab(tab) => switch_tab(window, tab),
         Hot::Minimize => {
@@ -1277,6 +1538,17 @@ fn pressed(window: HWND, hot: Hot) {
             unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
         }
         Hot::Launch => launch(window),
+        Hot::Update if with(|s| matches!(s.update, Update::Ready(_))).unwrap_or(false) => start_update(window),
+        Hot::Update => look_for_update(window, true),
+        Hot::Look => {
+            let said = with(|s| {
+                let p = s.package.as_mut()?;
+                Some(p.set(&updates_tab::LOOK, 1 - p.current(&updates_tab::LOOK).min(1)))
+            });
+            if let Some(text) = said.flatten() {
+                status(window, &text);
+            }
+        }
         Hot::ResetPage => reset_page(window),
         Hot::Page(i) => {
             with(|s| {
@@ -1412,6 +1684,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             let step: i32 = if ((w >> 16) as u16 as i16) > 0 { -1 } else { 1 };
             let changed = with(|s| {
                 let Some(drop) = &mut s.open else {
+                    if s.tab == Tab::Updates {
+                        s.hot = None;
+                        return updates_tab::wheel(s, step);
+                    }
                     // The page's rows, two a notch.
                     if s.tab != Tab::Settings {
                         return false;
@@ -1513,6 +1789,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             }
             0
         }
+        // Closed with half its files replaced, the package would be none.
+        WM_CLOSE if installing() => 0,
         WM_DESTROY => {
             // SAFETY: the message loop of this thread.
             unsafe { PostQuitMessage(0) };
@@ -1532,13 +1810,15 @@ pub fn run() -> Result<()> {
         anyhow::ensure!(GdiplusStartup(&mut token, &startup, null_mut()) == Ok, "GDI+ could not be started");
     }
     let package = Package::find().map(Package::load);
+    let updated = std::env::args().nth(1).as_deref() == Some(UPDATED);
     let ready = match &package {
+        Some(_) if updated => concat!("Updated to version ", env!("CARGO_PKG_VERSION"), ". Your saves, settings and shaders are as they were."),
         None => "Not in a package folder.",
         Some(p) if p.game_dir.is_none() => "First start: set the game's folder.",
         Some(_) => "Ready. Enter launches, Q / E switch tabs, Esc closes.",
     };
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(State { tab: Tab::Play, page: 0, hot: None, selected: Some(0), scroll: 0, open: None, status: ready.to_owned(), package });
+        Some(State { tab: Tab::Play, page: 0, hot: None, selected: Some(0), scroll: 0, open: None, status: ready.to_owned(), package, update: Update::NotAsked, news: Vec::new() });
     let class = wide("SasLauncherWindow");
     // SAFETY: the window's class, the window and its message loop, on this thread.
     unsafe {
@@ -1573,6 +1853,7 @@ pub fn run() -> Result<()> {
         DwmSetWindowAttribute(window, 33, (&raw const corner_round).cast(), 4);
         DwmSetWindowAttribute(window, 34, (&raw const border).cast(), 4);
         ShowWindow(window, SW_SHOW);
+        look_for_update(window, false);
         let mut message = MSG::default();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
             TranslateMessage(&message);
@@ -1585,6 +1866,117 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Draws the window, without showing one, into `.bmp` files in `SAS_PICTURES`.
+    #[test]
+    #[ignore = "writes pictures to look at"]
+    fn pictures() {
+        let out = PathBuf::from(std::env::var_os("SAS_PICTURES").unwrap());
+        let release = || Release::for_test("1.5", 133_514_957);
+        let news = || vec![update::Notes { version: "1.5".into(), lines: vec!["Something new.".into(), "Something longer ".repeat(12)] }];
+        let state = |tab, page, update, status: &str| State {
+            tab,
+            page,
+            hot: None,
+            selected: Some(5),
+            scroll: 0,
+            open: None,
+            status: status.to_owned(),
+            package: {
+                let mut p = Package::load(out.join("package"));
+                p.game_dir = Some(PathBuf::from("D:/Games/Game"));
+                Some(p)
+            },
+            news: if matches!(update, Update::Newest | Update::NoAnswer(_)) { Vec::new() } else { news() },
+            update,
+        };
+        let out_of = "Version 1.5 is out: the UPDATES tab installs it with one click.";
+        let mut scrolled = state(Tab::Updates, 0, Update::Newest, "Ready.");
+        scrolled.scroll = 120;
+        let shots = [
+            ("play", state(Tab::Play, 0, Update::Ready(release()), out_of)),
+            ("ready", state(Tab::Updates, 0, Update::Ready(release()), out_of)),
+            ("loading", state(Tab::Updates, 0, Update::Loading(release(), 55_000_000), "Downloading version 1.5 (128 MB). The launcher starts again by itself.")),
+            ("newest", scrolled),
+            ("settings", state(Tab::Settings, BUTTONS_PAGE, Update::NoAnswer("x".into()), "Ready.")),
+            ("upscaling", state(Tab::Settings, 1, Update::Newest, "Ready.")),
+            ("offline", state(Tab::Updates, 0, Update::NoAnswer("GitHub cannot be reached (is there an internet connection? error 12007)".into()), "Ready.")),
+        ];
+        let mut token = 0;
+        let startup = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+        // SAFETY: a picture in memory, read out of its own bits.
+        unsafe {
+            assert_eq!(GdiplusStartup(&mut token, &startup, null_mut()), Ok);
+            for (name, s) in shots {
+                let (w, h) = (px(WIDTH), px(HEIGHT));
+                let mut info = BITMAPINFO::default();
+                info.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() };
+                let memory = CreateCompatibleDC(null_mut());
+                let mut bits = null_mut();
+                let bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+                let old = SelectObject(memory, bitmap);
+                picture(memory, &s);
+                GdiFlush();
+                let size = (w * h * 4) as usize;
+                let mut file = b"BM".to_vec();
+                for v in [54 + size as u32, 0, 54, 40, w as u32, (-h) as u32, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
+                    file.extend_from_slice(&v.to_le_bytes());
+                }
+                file.extend_from_slice(std::slice::from_raw_parts(bits.cast::<u8>(), size));
+                std::fs::write(out.join(format!("{name}.bmp")), file).unwrap();
+                SelectObject(memory, old);
+                DeleteObject(bitmap);
+                DeleteDC(memory);
+            }
+        }
+    }
+
+    #[test]
+    fn xess_is_one_of_the_generators() {
+        let root = std::env::temp_dir().join(format!("sas-launcher-xess-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data/7952987A")).unwrap();
+        let start = |options: &str, game: &str| {
+            std::fs::write(root.join("options.ini"), options).unwrap();
+            std::fs::write(root.join("data/7952987A/settings.ini"), game).unwrap();
+            let _ = std::fs::remove_file(root.join("sas-launcher.ini"));
+            Package::load(root.clone())
+        };
+        let find = |key: &str| UPSCALING.iter().find(|r| r.key == key).unwrap();
+        let (times, generator, upscaler) = (find(GENERATION), find(GENERATOR), find("upscaler"));
+        let pick = |p: &mut Package, row: &Row, value: &str| p.set(row, row.values.iter().position(|v| v.1 == value).unwrap());
+        // What the files say, read anew as at the next start.
+        let files = || {
+            let p = Package::load(root.clone());
+            let get = |ini: &Ini, key: &str| ini.get(key).unwrap_or_default();
+            [get(&p.options, "xess_fg"), get(&p.game, GENERATION), get(&p.game, GENERATOR), get(&p.game, "upscaler")].join(" ")
+        };
+        let mut p = start("xess_fg = off\n", "frame_generation = off\nframe_generator = fsr\nupscaler = off\n");
+        assert_eq!((p.shown(times), p.shown(generator)), ("Off", "AMD FSR"));
+        // Chosen while off: on, with an upscaler that gives it the motion.
+        let said = pick(&mut p, generator, "xess");
+        assert!(said.contains("2x") && said.contains("Automatic"), "{said}");
+        assert_eq!(files(), "2 2x default default");
+        assert_eq!((p.shown(times), p.shown(generator), p.shown(upscaler)), ("2x", "Intel XeSS", "Automatic"));
+        pick(&mut p, times, "3x");
+        assert_eq!(files(), "3 3x default default");
+        // Off and on again: still Intel's, after a new start of the launcher too.
+        pick(&mut p, times, "off");
+        assert_eq!(files(), "off off default default");
+        let mut p = Package::load(root.clone());
+        assert_eq!((p.shown(times), p.shown(generator)), ("Off", "Intel XeSS"));
+        pick(&mut p, times, "2x");
+        assert_eq!(files(), "2 2x default default");
+        // Another one takes its place.
+        pick(&mut p, generator, "fsr");
+        assert_eq!(files(), "off 2x fsr default");
+        pick(&mut p, times, "off");
+        assert_eq!(Package::load(root.clone()).shown(generator), "AMD FSR");
+        // Set by the launcher before this one, or by hand.
+        let p = start("xess_fg = 2\n", "frame_generation = off\n");
+        assert_eq!((p.shown(times), p.shown(generator)), ("2x", "Intel XeSS"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn reset_sets_every_page_back_to_defaults() {

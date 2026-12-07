@@ -8,6 +8,8 @@
 
 mod ini;
 #[cfg(windows)]
+mod update;
+#[cfg(windows)]
 mod window;
 
 #[cfg(windows)]

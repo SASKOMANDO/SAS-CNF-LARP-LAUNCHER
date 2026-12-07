@@ -35,6 +35,11 @@ impl Ini {
         self.lines.iter().filter_map(|l| split(l)).find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.to_ascii_lowercase())
     }
 
+    /// Every key and its value as written.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.lines.iter().filter_map(|l| split(l))
+    }
+
     /// Gives the line of an option's old name its new one, unless the new
     /// one has a line already.
     pub fn renamed(mut self, old: &str, new: &str) -> Self {
