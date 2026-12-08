@@ -2166,12 +2166,17 @@ impl Shadow {
 
     /// The copy of the buffer object `object` (`crate::bufobj`): as
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
-    /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
+    /// object's size on 64 KiB, made zeroed when `committed` (or placed
+    /// in a shared heap with `LARP_COPY_SLAB`), that no CPU maps; counted
     /// apart from the copies of memory the GPU owns.
-    fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
+    fn uploaded_copy(object: Arc<crate::bufobj::Object>, committed: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let buffer = if committed {
+            host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?
+        } else {
+            host()?.uav_buffer_copy(size)?
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -4492,8 +4497,13 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         };
         let bytes = seen.end - key.0;
         // Made with no lock held.
-        let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
+        let making = std::time::Instant::now();
+        let kind = match plan {
+            Plan::Uploaded(_) => crate::hitch::What::Uploaded,
+            _ => crate::hitch::What::Copied,
+        };
+        let mut copy = match plan {
+            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object, false)?),
             Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
             Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
                 Some(fed) => fed,
@@ -4501,6 +4511,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             },
             Plan::Mirrored => Arc::new(mirrored(key.0, bytes)?),
         };
+        crate::hitch::since(kind, making);
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
         let mut no_memory = false;
@@ -4541,7 +4552,19 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                         drop(upload.take());
                         match want.make() {
                             Some(made) => upload = Some(made),
-                            None => no_memory = true,
+                            None => {
+                                no_memory = true;
+                                // Its bytes will not go up, so a copy placed in
+                                // a shared heap (not zeroed) would hold what the
+                                // range held before: made committed instead, as
+                                // it was before the slab, zeroed.
+                                if let Some(object) = copy.uploaded.clone()
+                                    && crate::copyslab::on()
+                                {
+                                    let committed = Arc::new(Shadow::uploaded_copy(object, true)?);
+                                    lost(std::mem::replace(&mut copy, committed));
+                                }
+                            }
                         }
                         continue;
                     }

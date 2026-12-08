@@ -23,9 +23,10 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
+use std::ops::{Deref, DerefMut};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
@@ -241,9 +242,14 @@ fn staging_override() -> Option<u64> {
     })
 }
 
+/// The least staging space without `LARP_DSTORAGE_STAGING_MB`: the title's
+/// 32 MiB holds streamed requests back that the workers could run at once
+/// (from thanos-larp, GPL-3.0).
+const LEAST_STAGING: u64 = 128 << 20;
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = staging_override().unwrap_or_else(|| u64::from(size));
+    let effective = staging_override().unwrap_or_else(|| u64::from(size).max(LEAST_STAGING));
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
@@ -953,7 +959,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 if !bounce {
                     return read_into(request, out).map(|()| size);
                 }
-                let mut data = vec![0; size];
+                let mut data = ScratchBuf::take(&SCRATCH_A, size);
                 read_into(request, &mut data)?;
                 out.copy_from_slice(&data);
                 Ok(size)
@@ -1021,15 +1027,79 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
+/// The most a worker keeps of a scratch buffer between requests. The buffers
+/// are reused, not made (and zeroed) for each streamed request (from
+/// thanos-larp, GPL-3.0).
+const SCRATCH_RETAIN_CAP: usize = 8 << 20;
+
+thread_local! {
+    static SCRATCH_A: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+    static SCRATCH_B: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+/// Reusable worker-thread scratch buffer returned to its `Cell` on drop.
+struct ScratchBuf {
+    slot: &'static std::thread::LocalKey<Cell<Vec<u8>>>,
+    buf: Vec<u8>,
+}
+
+impl ScratchBuf {
+    fn take(slot: &'static std::thread::LocalKey<Cell<Vec<u8>>>, len: usize) -> Self {
+        let mut buf = slot.with(Cell::take);
+        buf.resize(len, 0);
+        Self { slot, buf }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.buf.truncate(len);
+    }
+}
+
+impl Deref for ScratchBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl DerefMut for ScratchBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+}
+
+impl Drop for ScratchBuf {
+    fn drop(&mut self) {
+        if self.buf.capacity() <= SCRATCH_RETAIN_CAP {
+            self.slot.with(|cell| cell.set(std::mem::take(&mut self.buf)));
+        }
+    }
+}
+
+enum SourceBytes {
+    Borrowed(&'static [u8]),
+    Scratch(ScratchBuf),
+}
+
+impl Deref for SourceBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Scratch(b) => b,
+        }
+    }
+}
+
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = ScratchBuf::take(&SCRATCH_B, request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(SourceBytes::Scratch(packed));
     }
     Ok(source)
 }
@@ -1122,17 +1192,17 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBytes::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = ScratchBuf::take(&SCRATCH_A, size);
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(SourceBytes::Scratch(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.

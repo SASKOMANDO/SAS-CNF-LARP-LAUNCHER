@@ -28,6 +28,7 @@ mod byteviews;
 mod pix;
 mod made;
 mod heaps;
+mod hitch;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
@@ -64,6 +65,7 @@ pub mod copyback;
 mod constcheck;
 #[cfg(feature = "diagnostics")]
 pub mod passrec;
+mod copyslab;
 #[cfg(feature = "diagnostics")]
 mod copystat;
 pub mod descriptor;

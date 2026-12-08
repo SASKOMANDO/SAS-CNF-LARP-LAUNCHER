@@ -201,6 +201,7 @@ const UPSCALING: &[Row] = &[
 ];
 
 const PERFORMANCE: &[Row] = &[
+    row(File::Options, "quality_preset", "Quality preset", "Less detail for more fps, for this run.", "Off: the game's own picture. Balanced lowers ray-traced shadows, lighting and distant detail a little; Performance takes the cheapest values. What you set yourself in F10 stays.", &[("Off", "off"), ("Balanced", "balanced"), ("Performance", "performance")], 0),
     row(File::Options, "pipeline_wait", "Pipeline wait", "How long a frame may wait for a new pipeline.", "Full waits until every pipeline is made (no missing effects). 8 or 4 ms caps the wait against stutter: an effect may be missing for a frame.", &[("Full", "full"), ("8 ms", "8"), ("4 ms", "4")], 0),
     row(File::Options, "pipeline_hold", "Start waits for", "What the first screen waits for.", "All: every shader the game made before. Drawn: only those drawn in earlier sessions, so the menu comes sooner and the rest is built while you play.", &[("All shaders", "all"), ("Drawn before", "drawn")], 0),
     row(File::Options, "cpu_cores", "CPU cores", "Where the game's threads run.", "Fast: the faster cores, or those with the larger cache. Free: Windows places the threads; try it against stutter.", &[("Fast cores", "fast"), ("Free", "free")], 0),

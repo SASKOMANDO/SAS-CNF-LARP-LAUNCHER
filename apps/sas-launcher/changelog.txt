@@ -1,3 +1,9 @@
+1.5
+- Fewer stutters when you drive fast: the game's data is loaded and kept track of with less work.
+- Game saves are written in the background, so an autosave no longer stops the picture.
+- New Quality preset on the Performance page: Balanced or Performance for more fps, off by default.
+- Based on larp-amd 4.6.1: fixes for crashes on AMD cards, and for Series S on ultrawide monitors. Our frame generation stays as it was.
+
 1.4.2
 - No more ghosting on the character or the car when you turn the mouse fast with frame generation, on FSR 3.1 cards too.
 - FSR 3.1 and FSR 4 frame generation can be switched in the F10 menu while you play.

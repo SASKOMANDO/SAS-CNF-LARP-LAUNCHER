@@ -1539,6 +1539,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if !make || r.host.refused.load(Relaxed) {
             return None;
         }
+        let making = std::time::Instant::now();
         let clear = r
             .host
             .clear
@@ -1605,6 +1606,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
+        crate::hitch::since(crate::hitch::What::Texture, making);
     }
     made.clone()
 }
@@ -1959,6 +1961,22 @@ impl HostTexture {
         if layouts.each.iter().all(|&l| l == layout) {
             layouts.all = layout;
             layouts.each.clear();
+        }
+    }
+
+    /// The layout of flattened subresource `subresource` after the lists
+    /// submitted so far, or `None` if out of range for `self.shape`.
+    pub(crate) fn layout_of(&self, subresource: u32) -> Option<u32> {
+        let [mips, slices, planes] = self.shape;
+        let total = mips.checked_mul(slices)?.checked_mul(planes)?;
+        if subresource >= total {
+            return None;
+        }
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        if layouts.each.is_empty() {
+            Some(layouts.all)
+        } else {
+            layouts.each.get(subresource as usize).copied()
         }
     }
 

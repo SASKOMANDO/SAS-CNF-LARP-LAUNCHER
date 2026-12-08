@@ -205,6 +205,78 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// `LARP_QUALITY_PRESET=balanced`: costly options of the title's lowered for
+/// the run, the picture kept close. (The options and values are thanos-larp's
+/// presets for effects, ray-traced lighting and distant detail, GPL-3.0.)
+const BALANCED: &[(&str, &str)] = &[
+    ("ssro_sample_count", "2"),
+    ("pom_quality", "medium"),
+    ("tree_tessellation_enabled", "off"),
+    ("water_tessellation_quality", "medium"),
+    ("volumetrics_raymarch_resolution_unclamped", "off"),
+    ("alpha_transmission", "medium"),
+    ("shadow_particle_shadows", "off"),
+    ("shadow_grass_shadows", "low"),
+    ("shadow_soft_shadows", "medium"),
+    ("rt_dynamic_shadows", "off"),
+    ("rt_local_shadows", "low"),
+    ("rt_lod_light_shadows", "off"),
+    ("global_illumination_quality", "medium"),
+    ("small_cull_threshold", "0.5"),
+    ("tex_lod_scale_lod", "0.5"),
+    ("imposter_quality", "medium"),
+];
+
+/// `LARP_QUALITY_PRESET=performance`: the same options at their cheapest.
+const PERFORMANCE: &[(&str, &str)] = &[
+    ("ssro_sample_count", "1"),
+    ("pom_quality", "low"),
+    ("tree_tessellation_enabled", "off"),
+    ("water_tessellation_quality", "low"),
+    ("volumetrics_raymarch_resolution_unclamped", "off"),
+    ("alpha_transmission", "low"),
+    ("shadow_particle_shadows", "off"),
+    ("shadow_grass_shadows", "low"),
+    ("shadow_soft_shadows", "low"),
+    ("rt_dynamic_shadows", "off"),
+    ("rt_local_shadows", "low"),
+    ("rt_lod_light_shadows", "off"),
+    ("rt_directional_shadows", "low"),
+    ("bvh_quality", "low"),
+    ("global_illumination_quality", "low"),
+    ("lod_scale", "0.75"),
+    ("grass_lod", "0.5"),
+    ("small_cull_threshold", "1"),
+    ("tex_lod_scale_lod", "0.5"),
+    ("imposter_quality", "low"),
+];
+
+fn preset(name: &str) -> &'static [(&'static str, &'static str)] {
+    match name.trim() {
+        "balanced" => BALANCED,
+        "performance" => PERFORMANCE,
+        _ => &[],
+    }
+}
+
+/// Gives this run the values of preset `name` where neither the file nor the
+/// environment sets the option; nothing of it is written to the file. How
+/// many were given.
+fn apply_preset(opts: &mut [Opt], name: &str) -> usize {
+    let mut given = 0;
+    for (key, value) in preset(name) {
+        let Some(o) = opts.iter_mut().find(|o| o.def.key == *key) else { continue };
+        if o.wanted.is_none()
+            && o.env.is_none()
+            && let Some(Some(i)) = parse(o.def, value)
+        {
+            o.running = Some(i);
+            given += 1;
+        }
+    }
+    given
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -472,6 +544,12 @@ pub fn load(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
+    }
+    if let Ok(name) = std::env::var("LARP_QUALITY_PRESET") {
+        let given = apply_preset(&mut opts, &name);
+        println!("settings       quality preset {name}: {given} options given for this run, those set in F10 kept");
+    }
+    for o in &mut opts {
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }
@@ -922,6 +1000,22 @@ mod tests {
         assert_eq!(effective_block_value("taa", None, true, true), None);
         // Other settings are unaffected.
         assert_eq!(effective_block_value("sharpen", None, true, false), None);
+    }
+
+    #[test]
+    fn a_preset_gives_values_the_options_have_and_keeps_the_players() {
+        for name in ["balanced", "performance"] {
+            let mut opts: Vec<Opt> = SETTINGS
+                .iter()
+                .map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .collect();
+            let at = opts.iter().position(|o| o.def.key == "pom_quality").unwrap();
+            (opts[at].wanted, opts[at].running) = (Some(3), Some(3));
+            assert_eq!(apply_preset(&mut opts, name), preset(name).len() - 1);
+            assert_eq!(opts[at].running, Some(3));
+            assert!(opts.iter().all(|o| o.def.key == "pom_quality" || o.wanted.is_none()));
+        }
+        assert!(preset("off").is_empty());
     }
 
     #[test]

@@ -53,7 +53,7 @@
 
 ## Requirements
 
-- Nothing else to download: the release zip is the whole larp-amd 4.6 package
+- Nothing else to download: the release zip is the whole larp-amd 4.6 package with the fixes of 4.6.1
   with everything of this fork in it.
 - Your own copy of the game: the Xbox Series build, with `game_scarlett_master.exe` and its data
   files.
@@ -63,7 +63,7 @@
 
 ## Installation
 
-1. Download **`SAS-CNF-LARP-LAUNCHER-1.4.2.zip`** from the [Releases page](../../releases/latest).
+1. Download **`SAS-CNF-LARP-LAUNCHER-1.5.zip`** from the [Releases page](../../releases/latest).
 2. Unpack it anywhere, in a folder of its own (not inside `Program Files`).
 3. Start **`sas-launcher.exe`**.
 4. First start only: press **SET GAME FOLDER** and pick the game's folder (the one with
@@ -75,7 +75,7 @@
 **NVIDIA cards:** set the shader heap once, from PowerShell started as administrator:
 
 ```powershell
-& "C:\path\to\SAS-CNF-LARP-LAUNCHER-1.4.2\bin\larp.exe" nv-profile --mb 2048
+& "C:\path\to\SAS-CNF-LARP-LAUNCHER-1.5\bin\larp.exe" nv-profile --mb 2048
 ```
 
 (`--mb 1024` for 8 GB cards.) `series-x.cmd` and `series-s.cmd` still start the game without the
@@ -217,6 +217,8 @@ They need Microsoft Edge WebView2, which comes with Windows 10 and 11. Their bro
   generation a much smaller turn than the real one, and the character or the car was drawn twice.
   They get the real one now, on every card.
 - **FSR 3.1 and FSR 4 frame generation** are switched in the F10 menu while you play.
+- **Fewer stutters:** streaming and memory tracking cost less, and game saves are written in the
+  background. A **Quality preset** (*Settings → Performance*) trades a little detail for more fps.
 - **Straight to the screen:** a picture larger than the screen (4K on a 1440p one) skips the
   Windows desktop, for less input lag (*Settings → Display*).
 - **AMD Anti-Lag 2** is off by default (*Settings → Upscaling & frames*). With frame generation it
@@ -312,6 +314,7 @@ describes it: see [LARP-AMD-README.md](LARP-AMD-README.md) and the [docs](docs/)
   in-game YouTube.
 - **[larp-weather-fix](https://github.com/sov87/larp-weather-fix)** by sov87 (GPL-3.0-or-later):
   the weather that moves on by itself again.
+- **[thanos-larp](https://github.com/LovelyCrybaby/thanos-larp)** (GPL-3.0): some of the performance code.
 - **Z-ROX** (GPL-3.0-or-later): its runtime is vendored in `crates/zrox-rt` and
   `crates/zrox-layout` (see their `NOTICE` files).
 - **Portheon** (GPL-3.0-or-later): the keyboard key caps in the game's prompts.
@@ -327,7 +330,7 @@ every release is in this repository. Menyoo DX12 stays under its own MIT licence
 
 ## Türkçe
 
-**SAS CNF LARP LAUNCHER**, larp-amd 4.6'nın üzerine kurulu, hazır bir paket. Başka bir şey
+**SAS CNF LARP LAUNCHER**, larp-amd 4.6.1'in üzerine kurulu, hazır bir paket. Başka bir şey
 indirmene gerek yok. İçinde şunlar var:
 
 - **SAS klavye-mouse desteği:**
@@ -351,7 +354,7 @@ indirmene gerek yok. İçinde şunlar var:
 
 **Kurulum**
 
-1. [Releases](../../releases/latest) sayfasından **`SAS-CNF-LARP-LAUNCHER-1.4.2.zip`** dosyasını indir.
+1. [Releases](../../releases/latest) sayfasından **`SAS-CNF-LARP-LAUNCHER-1.5.zip`** dosyasını indir.
 2. Zip'i kendi klasörüne aç (`Program Files`'ın içine değil).
 3. **`sas-launcher.exe`**'yi çalıştır. İlk açılışta **SET GAME FOLDER** ile oyunun klasörünü
    (`game_scarlett_master.exe`'nin olduğu yer) seç.

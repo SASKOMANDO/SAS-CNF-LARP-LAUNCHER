@@ -128,6 +128,63 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     #[cfg(feature = "diagnostics")]
     calls::covering(&j.ahead, ranges);
+    normalize_ahead(&mut j.ahead);
+}
+
+/// Sorts and merges overlapping or adjacent `[first, last)` page runs in
+/// `ahead` so `ahead_covers` can answer queries in O(log K) via binary search.
+/// Merging is sound because every run in `ahead` was queried under the same
+/// `Journal::ahead_asked` timestamp, so the union of `ahead` is the exact set
+/// of pages whose `Journal::written` entries are current for `ahead_asked`.
+fn normalize_ahead(ahead: &mut Vec<(usize, usize)>) {
+    if ahead.len() <= 1 {
+        return;
+    }
+    ahead.sort_unstable();
+    let mut write = 0usize;
+    for read in 1..ahead.len() {
+        let (start, end) = ahead[read];
+        if start <= ahead[write].1 {
+            ahead[write].1 = ahead[write].1.max(end);
+        } else {
+            write += 1;
+            ahead[write] = (start, end);
+        }
+    }
+    ahead.truncate(write + 1);
+}
+
+/// Inserts `[first, last)` into an already-normalized (sorted, disjoint,
+/// non-adjacent) `ahead` vector, merging any overlapping or adjacent runs in
+/// place so `ahead_covers` remains valid immediately after every insert.
+fn insert_ahead_run(ahead: &mut Vec<(usize, usize)>, mut first: usize, mut last: usize) {
+    if first >= last {
+        return;
+    }
+    // First index whose end >= first (could overlap or touch on the left).
+    let lo = ahead.partition_point(|&(_, b)| b < first);
+    let mut hi = lo;
+    while hi < ahead.len() && ahead[hi].0 <= last {
+        first = first.min(ahead[hi].0);
+        last = last.max(ahead[hi].1);
+        hi += 1;
+    }
+    if lo == hi {
+        ahead.insert(lo, (first, last));
+    } else {
+        ahead[lo] = (first, last);
+        if hi > lo + 1 {
+            ahead.drain(lo + 1..hi);
+        }
+    }
+}
+
+/// Whether the normalized (sorted, disjoint) page runs in `ahead` cover
+/// `[first, last)`.
+#[inline]
+fn ahead_covers(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let i = ahead.partition_point(|&(a, _)| a <= first);
+    i > 0 && first <= last && last <= ahead[i - 1].1
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -208,8 +265,8 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             crate::vmcalls::spared();
             continue;
         }
-        if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last) {
-            j.ahead.push((first, last));
+        if !ahead_covers(&j.ahead, first, last) && ask_kernel(j, first, last) {
+            insert_ahead_run(&mut j.ahead, first, last);
         }
     }
     j.kept = !j.ahead.is_empty();
@@ -328,9 +385,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    ahead_covers(&j.ahead, first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -348,7 +403,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     // refresh threads share the journal without serializing on a mutex.
     {
         let j = journal_read();
-        if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        if ahead_covers(&j.ahead, first, last) {
             return Some((
                 j.ahead_asked,
                 j.written
@@ -361,7 +416,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
-    if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if ahead_covers(&j.ahead, first, last) {
         return Some((
             j.ahead_asked,
             j.written
@@ -649,6 +704,27 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     Some(guard_view(start, end))
 }
 
+/// Maximal contiguous runs `[d_start, d_end)` of blocks in `[first, last)`
+/// that are absent from `set`. Returns an empty `Vec` (zero heap allocation)
+/// when every block in `[first, last)` is present.
+fn missing_runs(set: &BTreeSet<usize>, first: usize, last: usize) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    if first >= last {
+        return runs;
+    }
+    let mut expected = first;
+    for &b in set.range(first..last) {
+        if b > expected {
+            runs.push((expected, b));
+        }
+        expected = b + 1;
+    }
+    if expected < last {
+        runs.push((expected, last));
+    }
+    runs
+}
+
 /// [`guard`] for memory known to be a view, under the guards' lock
 /// throughout.
 fn guard_view(start: usize, end: usize) -> Vec<usize> {
@@ -656,52 +732,51 @@ fn guard_view(start: usize, end: usize) -> Vec<usize> {
     install();
     let mut g = guards();
     let mut written = Vec::new();
-    let mut run: Option<usize> = None;
+    // Nearly all blocks queried per frame (~150,000) are clean: extract only
+    // the missing (dirty) runs in one sequential BTree leaf scan — zero heap
+    // allocation when all blocks are clean, and O(dirty runs) space & work
+    // instead of cloning every clean block when a few blocks are dirty.
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    // The range's clean blocks, in order: read off the set in one pass,
-    // not looked up one block at a time. A frame asks about some 10 GB of
-    // view memory, 150,000 blocks, nearly all clean: the lookups were most
-    // of the 60-90 ms a frame of "guards". What the loop adds to
-    // the set meanwhile is the block it stands at or ones before it.
-    let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
-    if clean.len() == last - first {
+    let dirty_runs = missing_runs(&g.clean, first, last);
+    if dirty_runs.is_empty() {
         // Nothing written, mapped or new since the range was last taken.
         return written;
     }
-    let mut next_clean = 0;
     let mut uncommitted_until = first;
-    for block in first..=last {
-        while next_clean < clean.len() && clean[next_clean] < block {
-            next_clean += 1;
-        }
-        let is_clean = next_clean < clean.len() && clean[next_clean] == block;
-        let mut open = block < last && !is_clean;
-        if open && g.absent.contains(&block) {
-            // Ordinary commits need no runtime mapping notification. Reuse
-            // this asking's query for the following blocks in the same region.
-            if block >= uncommitted_until {
-                uncommitted_until = uncommitted_end(block);
+    for (d_start, d_end) in dirty_runs {
+        let mut run: Option<usize> = None;
+        for block in d_start..d_end {
+            let mut open = true;
+            if g.absent.contains(&block) {
+                // Ordinary commits need no runtime mapping notification. Reuse
+                // this asking's query for the following blocks in the same region.
+                if block >= uncommitted_until {
+                    uncommitted_until = uncommitted_end(block);
+                }
+                open = block >= uncommitted_until;
+                if open {
+                    g.absent.remove(&block);
+                }
             }
-            open = block >= uncommitted_until;
             if open {
-                g.absent.remove(&block);
+                written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
+                if g.protected.contains(&block) {
+                    // Written through the runtime, still read-only.
+                    g.clean.insert(block);
+                    // A view of its bytes mapped since ([`views_mapped`]) is
+                    // guarded now (none changes if all are read-only already).
+                    protect_aliases(&mut g, block, block + 1);
+                } else {
+                    run.get_or_insert(block);
+                    continue;
+                }
             }
-        }
-        if open {
-            written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
-            if g.protected.contains(&block) {
-                // Written through the runtime, still read-only.
-                g.clean.insert(block);
-                // A view of its bytes mapped since ([`views_mapped`]) is
-                // guarded now (none changes if all are read-only already).
-                protect_aliases(&mut g, block, block + 1);
-            } else {
-                run.get_or_insert(block);
-                continue;
+            if let Some(from) = run.take() {
+                protect(&mut g, from, block);
             }
         }
         if let Some(from) = run.take() {
-            protect(&mut g, from, block);
+            protect(&mut g, from, d_end);
         }
     }
     drop(g);
@@ -1780,5 +1855,152 @@ pub(crate) mod calls {
             total as f64 / frames,
             words.join("; "),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_ahead_and_ahead_covers_match_page_union() {
+        // Empty
+        let mut ahead = Vec::new();
+        normalize_ahead(&mut ahead);
+        assert!(ahead.is_empty());
+        assert!(!ahead_covers(&ahead, 0, 1));
+        assert!(!ahead_covers(&ahead, 0, 0));
+
+        // Unsorted, overlapping, nested, and adjacent runs normalize to disjoint sorted spans.
+        let mut ahead = vec![(20, 30), (5, 10), (10, 15), (7, 12), (25, 40), (50, 55)];
+        normalize_ahead(&mut ahead);
+        assert_eq!(ahead, vec![(5, 15), (20, 40), (50, 55)]);
+
+        assert!(ahead_covers(&ahead, 5, 15));
+        assert!(ahead_covers(&ahead, 8, 12));
+        assert!(ahead_covers(&ahead, 20, 40));
+        assert!(ahead_covers(&ahead, 50, 55));
+        assert!(!ahead_covers(&ahead, 4, 10));
+        assert!(!ahead_covers(&ahead, 14, 16));
+        assert!(!ahead_covers(&ahead, 15, 20));
+        assert!(!ahead_covers(&ahead, 54, 56));
+        // Explicit boundary cases: empty, reversed, spanning two adjacent runs,
+        // touching an endpoint without containment, and arithmetic near usize::MAX.
+        assert!(ahead_covers(&ahead, 5, 5));
+        assert!(ahead_covers(&ahead, 15, 15));
+        assert!(!ahead_covers(&ahead, 16, 16));
+        assert!(!ahead_covers(&ahead, 0, 0));
+        assert!(!ahead_covers(&ahead, 12, 8));
+        assert!(!ahead_covers(&ahead, 20, 19));
+        // Touching endpoints without being contained:
+        assert!(!ahead_covers(&ahead, 4, 5));
+        assert!(!ahead_covers(&ahead, 15, 16));
+        assert!(!ahead_covers(&ahead, 4, 6));
+        assert!(!ahead_covers(&ahead, 14, 16));
+        assert!(!ahead_covers(&ahead, 19, 21));
+        assert!(!ahead_covers(&ahead, 39, 41));
+        // Spanning two adjacent runs merged by normalize_ahead ((5, 10) + (10, 15) -> (5, 15)):
+        assert!(ahead_covers(&ahead, 8, 12));
+        assert!(ahead_covers(&ahead, 5, 15));
+        // Spanning across a 1-page gap between disjoint runs ((15, 20) gap):
+        assert!(!ahead_covers(&ahead, 14, 21));
+
+        // Arithmetic near usize::MAX:
+        let max = usize::MAX;
+        let mut hi = vec![(max - 20, max - 10), (max - 10, max), (max - 15, max - 5)];
+        normalize_ahead(&mut hi);
+        assert_eq!(hi, vec![(max - 20, max)]);
+        assert!(ahead_covers(&hi, max - 20, max));
+        assert!(ahead_covers(&hi, max - 1, max));
+        assert!(ahead_covers(&hi, max, max));
+        assert!(!ahead_covers(&hi, max - 21, max));
+        assert!(!ahead_covers(&hi, max, max - 1));
+
+        // Randomized equivalence: normalize_ahead, incremental insert_ahead_run,
+        // and ahead_covers vs exact page-union coverage.
+        let mut seed = 0x5EED_CAFE_1234_5678u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..500 {
+            let mut covered = [false; 128];
+            let mut raw = Vec::new();
+            let mut incremental = Vec::new();
+            let count = (next() % 16) as usize;
+            for _ in 0..count {
+                let a = (next() % 120) as usize;
+                let len = 1 + (next() % 16) as usize;
+                let b = (a + len).min(128);
+                raw.push((a, b));
+                insert_ahead_run(&mut incremental, a, b);
+                for slot in &mut covered[a..b] {
+                    *slot = true;
+                }
+            }
+            let mut norm = raw;
+            normalize_ahead(&mut norm);
+            assert_eq!(incremental, norm);
+            for w in norm.windows(2) {
+                assert!(w[0].0 < w[0].1);
+                assert!(w[0].1 < w[1].0);
+            }
+            for _ in 0..64 {
+                let a = (next() % 128) as usize;
+                let b = (a + 1 + (next() % 20) as usize).min(128);
+                let expected = covered[a..b].iter().all(|&c| c);
+                assert_eq!(ahead_covers(&norm, a, b), expected, "norm={norm:?} query=({a},{b})");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_runs_match_reference() {
+        let full: BTreeSet<usize> = (100..200).collect();
+        let runs = missing_runs(&full, 100, 200);
+        assert!(runs.is_empty());
+        // All-clean fast path must perform zero heap allocation.
+        assert_eq!(runs.capacity(), 0);
+
+        // Empty or inverted ranges.
+        assert_eq!(missing_runs(&full, 150, 150).capacity(), 0);
+        assert_eq!(missing_runs(&full, 160, 150).capacity(), 0);
+
+        // Randomized equivalence against element-by-element scan.
+        let mut seed = 0xDEAD_BEEF_9876_5432u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..500 {
+            let mut set = BTreeSet::new();
+            let density = (next() % 101) as usize;
+            for b in 0..128usize {
+                if ((next() % 100) as usize) < density {
+                    set.insert(b);
+                }
+            }
+            let first = (next() % 128) as usize;
+            let last = first + (next() % (129 - first) as u64) as usize;
+
+            let runs = missing_runs(&set, first, last);
+            let mut expanded = Vec::new();
+            for &(a, b) in &runs {
+                assert!(a < b);
+                expanded.extend(a..b);
+            }
+            for w in runs.windows(2) {
+                assert!(w[0].1 < w[1].0, "runs must be non-adjacent: {runs:?}");
+            }
+            let expected_missing: Vec<usize> = (first..last).filter(|b| !set.contains(b)).collect();
+            assert_eq!(expanded, expected_missing);
+            if expected_missing.is_empty() {
+                assert_eq!(runs.capacity(), 0);
+            }
+        }
     }
 }

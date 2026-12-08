@@ -140,6 +140,7 @@ impl Pending {
             done.notify_all();
             return;
         }
+        super::blobs::pipeline_key(&self.key);
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
@@ -582,7 +583,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         raise_maker(p);
-        if !p.lasting()
+        if IN_FULL.get() {
+            wait_for(p, frame);
+        } else if !p.lasting()
             && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
@@ -596,6 +599,30 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+thread_local! {
+    /// Set while [`ready_in_full`] asks.
+    static IN_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`ready`] for an indirect execution: with a wait budget
+/// (`LARP_PIPELINE_WAIT_MS`) it still waits until the pipeline is made, unless
+/// `LARP_INDIRECT_WAIT=0`. The card's own passes write the counts and arguments
+/// indirect draws read and read what those draws write: with some of them
+/// dropped the card ran arguments no pass had written, and the device was lost
+/// (found by thanos-larp, GPL-3.0). Other draws still pop in.
+pub(crate) fn ready_in_full(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if pipeline_wait_budget().is_none()
+        || !*ON.get_or_init(|| std::env::var("LARP_INDIRECT_WAIT").map_or(true, |v| v.trim() != "0"))
+    {
+        return ready(p);
+    }
+    IN_FULL.set(true);
+    let made = ready(p);
+    IN_FULL.set(false);
+    made
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -761,6 +788,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    crate::hitch::note(crate::hitch::What::Pipeline, waited.as_micros() as u64);
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
@@ -1647,7 +1675,8 @@ fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
 /// 83,579 listed pipelines anew in 253 s.
 fn worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let env_val = std::env::var("LARP_PRELOAD_THREADS")
+    let env_val = std::env::var("LARP_PIPELINE_WORKERS")
+        .or_else(|_| std::env::var("LARP_PRELOAD_THREADS"))
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
     let workers = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {

@@ -1683,6 +1683,11 @@ struct Picked {
     entry: Option<u32>,
 }
 
+type WatchSet = std::collections::HashSet<(u64, u64), crate::host::FastHash>;
+
+const WATCH_BUCKET_SHIFT: u32 = 20;
+const MAX_WATCH_BUCKETS: usize = 64;
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -1701,6 +1706,11 @@ struct Picks {
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
     by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    /// The ranges of `by_watch` by the MiBs they lie in: a change looks at
+    /// the ranges near it, not at all of them (from thanos-larp, GPL-3.0).
+    watch_buckets: crate::host::FastMap<u64, WatchSet>,
+    /// The ranges over more than [`MAX_WATCH_BUCKETS`] MiB, in no bucket.
+    large_watches: WatchSet,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1774,6 +1784,7 @@ impl Picks {
             at.remove(&slot);
             if at.is_empty() {
                 self.by_watch.remove(&was.watch);
+                self.unindex_watch(was.watch);
             }
         }
         Some(was)
@@ -1793,8 +1804,103 @@ impl Picks {
             *span.to.entry(*to).or_default() += 1;
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        let watch = picked.watch;
+        let at = self.by_watch.entry(watch).or_default();
+        let new = at.is_empty();
+        at.insert(slot);
+        if new {
+            self.index_watch(watch);
+        }
         self.slots.insert(slot, picked);
+    }
+
+    fn index_watch(&mut self, watch: (u64, u64)) {
+        if watch.0 >= watch.1 {
+            return;
+        }
+        let first = watch.0 >> WATCH_BUCKET_SHIFT;
+        let last = (watch.1 - 1) >> WATCH_BUCKET_SHIFT;
+        if last.saturating_sub(first) < MAX_WATCH_BUCKETS as u64 {
+            for b in first..=last {
+                self.watch_buckets.entry(b).or_default().insert(watch);
+            }
+        } else {
+            self.large_watches.insert(watch);
+        }
+    }
+
+    fn unindex_watch(&mut self, watch: (u64, u64)) {
+        if watch.0 >= watch.1 {
+            return;
+        }
+        let first = watch.0 >> WATCH_BUCKET_SHIFT;
+        let last = (watch.1 - 1) >> WATCH_BUCKET_SHIFT;
+        if last.saturating_sub(first) < MAX_WATCH_BUCKETS as u64 {
+            for b in first..=last {
+                if let Some(set) = self.watch_buckets.get_mut(&b) {
+                    set.remove(&watch);
+                    if set.is_empty() {
+                        self.watch_buckets.remove(&b);
+                    }
+                }
+            }
+        } else {
+            self.large_watches.remove(&watch);
+        }
+    }
+
+    /// Appends every slot whose watched range intersects any interval in sorted `changes`.
+    fn collect_watched_slots(&self, changes: &[(u64, u64)], slots: &mut Vec<u32>) {
+        if changes.is_empty() || self.by_watch.is_empty() {
+            return;
+        }
+        let change_buckets: u64 = changes
+            .iter()
+            .filter(|&&(a, b)| a < b)
+            .map(|&(a, b)| ((b - 1) >> WATCH_BUCKET_SHIFT).saturating_sub(a >> WATCH_BUCKET_SHIFT) + 1)
+            .fold(0u64, u64::saturating_add);
+        if change_buckets == 0 {
+            return;
+        }
+        if change_buckets as usize > self.by_watch.len() / 8 {
+            for (watch, at) in &self.by_watch {
+                if meets(changes, *watch) {
+                    slots.extend(at.iter().copied());
+                }
+            }
+            return;
+        }
+        for &watch in &self.large_watches {
+            if meets(changes, watch)
+                && let Some(at) = self.by_watch.get(&watch)
+            {
+                slots.extend(at.iter().copied());
+            }
+        }
+        let mut seen_watches: Option<WatchSet> = None;
+        for &(a, b) in changes {
+            if a >= b {
+                continue;
+            }
+            let first = a >> WATCH_BUCKET_SHIFT;
+            let last = (b - 1) >> WATCH_BUCKET_SHIFT;
+            for bucket in first..=last {
+                let Some(set) = self.watch_buckets.get(&bucket) else { continue };
+                for &watch in set {
+                    if watch.0 >> WATCH_BUCKET_SHIFT < bucket {
+                        let seen = seen_watches.get_or_insert_with(WatchSet::default);
+                        if !seen.insert(watch) {
+                            continue;
+                        }
+                    }
+                    if meets(changes, watch)
+                        && let Some(at) = self.by_watch.get(&watch)
+                    {
+                        slots.extend(at.iter().copied());
+                    }
+                }
+            }
+        }
     }
 
     /// What a look at a slot no event named found changed, as an index of
@@ -3615,11 +3721,7 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
-                        }
-                    }
+                    picks.collect_watched_slots(&changes, &mut slots);
                 }
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
@@ -4842,30 +4944,27 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    #[cfg(not(feature = "diagnostics"))]
-                    list.note_program(|| self.program_text("mesh"));
-                    #[cfg(feature = "diagnostics")]
-                    self.draw_bytes(list, None);
-                    #[cfg(feature = "diagnostics")]
-                    let cells = self.cells_before(list);
-                    #[cfg(feature = "diagnostics")]
-                    let recorded = self.record_before(list, false, || format!("mesh {x}"));
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
-                    #[cfg(feature = "diagnostics")]
-                    crate::passrec::after(list, recorded);
-                    #[cfg(feature = "diagnostics")]
-                    self.cells_after(list, cells);
-                    #[cfg(feature = "diagnostics")]
-                    self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                    true
-                }
-                Err(_) => false,
+            && {
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| self.op_text(format!("mesh {x}"), false));
+                #[cfg(not(feature = "diagnostics"))]
+                list.note_program(|| self.program_text("mesh"));
+                #[cfg(feature = "diagnostics")]
+                self.draw_bytes(list, None);
+                #[cfg(feature = "diagnostics")]
+                let cells = self.cells_before(list);
+                #[cfg(feature = "diagnostics")]
+                let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                // SAFETY: an open list with everything set.
+                unsafe { list.list7.DispatchMesh(x, 1, 1) };
+                #[cfg(feature = "diagnostics")]
+                crate::passrec::after(list, recorded);
+                #[cfg(feature = "diagnostics")]
+                self.cells_after(list, cells);
+                #[cfg(feature = "diagnostics")]
+                self.note_views(list, false, None);
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+                true
             };
         self.queried(list, ran);
         if !ran {
@@ -6457,7 +6556,9 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        // Waited for in full, with no budget: the passes of the card read what
+        // it writes (`crate::pipeline::host_pipeline_in_full`).
+        let Some(p) = crate::pipeline::host_pipeline_in_full(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -7306,11 +7407,9 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
-    if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
-    {
+    if crate::host::host().is_some_and(|h| h.depth_bounds()) {
         // SAFETY: an open list on a device that supports depth bounds.
-        unsafe { l1.OMSetDepthBounds(min, max) };
+        unsafe { list.list7.OMSetDepthBounds(min, max) };
     }
 }
 
@@ -7336,5 +7435,47 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+
+    #[test]
+    fn bucket_watch_lookup_matches_full_scan() {
+        let mut picks = Picks::default();
+        let watches = [
+            (0x10_0000u64, 0x10_0400u64),
+            (0x1F_FF00, 0x20_0200),
+            (0x40_0000, 0x40_1000),
+            (0x50_0000, 0x55_0000),
+            (0x100_0000, 0x600_0000),
+        ];
+        for (idx, &watch) in watches.iter().enumerate() {
+            picks.put(idx as u32, Picked { copy: None, watch, entry: None });
+            picks.put((idx + 100) as u32, Picked { copy: None, watch, entry: None });
+        }
+        let queries = [
+            vec![(0x10_0100u64, 0x10_0200u64)],
+            vec![(0x20_0000u64, 0x20_0100u64)],
+            vec![(0x10_0300u64, 0x20_0050u64), (0x180_0000u64, 0x180_0100u64)],
+            vec![(0x30_0000u64, 0x35_0000u64)],
+        ];
+        for changes in &queries {
+            let mut got = Vec::new();
+            picks.collect_watched_slots(changes, &mut got);
+            got.sort_unstable();
+            got.dedup();
+            let mut want = Vec::new();
+            for (watch, at) in &picks.by_watch {
+                if meets(changes, *watch) {
+                    want.extend(at.iter().copied());
+                }
+            }
+            want.sort_unstable();
+            want.dedup();
+            assert_eq!(got, want, "mismatch for {changes:?}");
+        }
+        assert!(picks.take(1).is_some());
+        assert!(picks.take(101).is_some());
+        let mut after = Vec::new();
+        picks.collect_watched_slots(&[(0x20_0000, 0x20_0100)], &mut after);
+        assert!(after.is_empty(), "removed multi-bucket watch should not match");
     }
 }

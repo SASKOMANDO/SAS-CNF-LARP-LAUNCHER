@@ -75,6 +75,68 @@ fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Updates handed in and not yet written, by number, oldest first; and the
+/// number of the next.
+struct Turns {
+    next: u64,
+    waiting: std::collections::BTreeSet<u64>,
+}
+
+static TURNS: Mutex<Turns> = Mutex::new(Turns { next: 0, waiting: std::collections::BTreeSet::new() });
+static TURN_ENDED: std::sync::Condvar = std::sync::Condvar::new();
+
+fn turns() -> std::sync::MutexGuard<'static, Turns> {
+    TURNS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// An update's place in the order the title handed them in. It is given up
+/// when dropped: written, failed, or never begun.
+struct Turn(u64);
+
+impl Turn {
+    fn take() -> Turn {
+        let mut t = turns();
+        let n = t.next;
+        t.next += 1;
+        t.waiting.insert(n);
+        Turn(n)
+    }
+
+    /// Waits until every update handed in before this one is done.
+    fn wait(&self) {
+        wait_before(self.0);
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        turns().waiting.remove(&self.0);
+        TURN_ENDED.notify_all();
+    }
+}
+
+fn wait_before(n: u64) {
+    let mut t = turns();
+    while t.waiting.first().is_some_and(|&first| first < n) {
+        t = TURN_ENDED.wait(t).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Waits until every update handed in so far is written. The process must
+/// not end before that.
+pub fn written() {
+    let next = turns().next;
+    wait_before(next);
+}
+
+/// [`saves_lock`], once the updates handed in so far are written: what reads
+/// the saves after an update sees it, as when updates were written at the
+/// call.
+fn settled() -> std::sync::MutexGuard<'static, ()> {
+    written();
+    saves_lock()
+}
+
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
 /// byte becomes `%XX`. The result never contains a dot.
 fn file_name(name: &str) -> String {
@@ -292,15 +354,38 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     let dir = container_dir(root, name);
     let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
     if !done {
-        let display = std::fs::read_to_string(old.join(".display")).unwrap_or_default();
-        let mut blobs: Vec<(String, Vec<u8>)> = std::fs::read_dir(old)
-            .ok()?
-            .flatten()
-            .filter_map(|e| {
-                let blob = decode(e.file_name().to_str()?)?;
-                Some((blob, std::fs::read(e.path()).ok()?))
-            })
-            .collect();
+        // Every blob is read or nothing is moved: a blob left out here would
+        // be deleted with the old folder below, now or at a later open. What
+        // cannot be read now (another program holds it) stays where it is.
+        let refused = |what: &Path, e: std::io::Error| -> Option<PathBuf> {
+            tracing::warn!(
+                container = name,
+                file = %what.display(),
+                %e,
+                "game save: not moved to the versioned layout yet"
+            );
+            None
+        };
+        let display = match std::fs::read_to_string(old.join(".display")) {
+            Ok(display) => display,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return refused(&old.join(".display"), e),
+        };
+        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+        for entry in std::fs::read_dir(old).ok()? {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => return refused(old, e),
+            };
+            let Some(blob) = entry.file_name().to_str().and_then(decode) else { continue };
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            match std::fs::read(entry.path()) {
+                Ok(data) => blobs.push((blob, data)),
+                Err(e) => return refused(&entry.path(), e),
+            }
+        }
         blobs.sort();
         let sources: Vec<_> = blobs
             .iter()
@@ -328,6 +413,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -362,13 +448,13 @@ impl Provider {
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
-        let _saves = saves_lock();
+        let _saves = settled();
         containers(&root); // converts old containers now
         Ok(Provider { root })
     }
 
     fn remaining(&self) -> u64 {
-        let _saves = saves_lock();
+        let _saves = settled();
         remaining(&self.root)
     }
 
@@ -473,9 +559,41 @@ impl Update {
     }
 }
 
+/// A blob of the old layout that cannot be read now (another program
+/// holds it open) stops the move: the old folder stays as it is, and the
+/// move is made whole at a later open. Before, the blob was left out of the
+/// new version, and the next open deleted the old folder with it.
+#[cfg(all(test, windows))]
+#[test]
+fn a_blob_that_cannot_be_read_is_not_lost_when_the_old_layout_is_moved() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-migrate-{}-{unique}", std::process::id()));
+    let old = root.join(file_name("slot"));
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join(file_name("a")), b"first").unwrap();
+    std::fs::write(old.join(file_name("b")), b"second").unwrap();
+    std::fs::write(old.join(".display"), b"Slot").unwrap();
+    {
+        // Open with no sharing, as a scanner or a backup tool may hold it.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(old.join(file_name("b")));
+        let _held = held.unwrap();
+        let _ = migrate(&root, "slot", &old);
+    }
+    let found = containers(&root);
+    let c = Container { dir: container_dir(&root, "slot"), name: "slot".into() };
+    let blobs = read(&c, None);
+    let _ = std::fs::remove_dir_all(&root);
+    let blobs = blobs.expect("the container is there");
+    let names: Vec<&str> = blobs.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(blobs[1].1, b"second");
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
-    let _saves = saves_lock();
+    let _saves = settled();
     let dir = container_dir(root, name);
     match current_named(&dir, name) {
         Ok(Some(_)) => {}
@@ -493,7 +611,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
 
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
-    let _saves = saves_lock();
+    let _saves = settled();
     let version = current_named(&c.dir, &c.name)
         .map_err(|e| io_error(&c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
@@ -563,7 +681,7 @@ pub struct BlobInfo {
 /// `keep` until it returns false; never under our lock (it may call us).
 fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callback: ContainerCallback) {
     let infos: Vec<(CString, CString, u32, u64, i64)> = {
-        let _saves = saves_lock();
+        let _saves = settled();
         containers(root)
             .into_iter()
             .filter(|(name, _)| keep(name))
@@ -726,7 +844,7 @@ extern "system" fn enumerate_blobs(
     };
     let prefix = text(prefix).unwrap_or_default();
     let blobs = {
-        let _saves = saves_lock();
+        let _saves = settled();
         let version = current_named(&c.dir, &c.name).ok().flatten();
         version.map(|v| v.sizes()).unwrap_or_default()
     };
@@ -882,8 +1000,44 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let identity = (&raw const SUBMIT).cast();
+    // A copy: the title may close the handle once the call is made.
+    let Some(update) = get(update).cloned() else {
+        return xasync::finished(block, identity, E_INVALIDARG);
+    };
+    if !async_saves() {
+        return xasync::finished(block, identity, write(&update));
+    }
+    let turn = Turn::take();
+    xasync::pending_with(block, identity, move || {
+        turn.wait();
+        let hr = write(&update);
+        drop(turn);
+        if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
+    })
+}
+
+/// Writes `update` and says how long it took.
+fn write(update: &Update) -> HRESULT {
+    let started = std::time::Instant::now();
+    let hr = update.submit();
+    tracing::info!(
+        ms = started.elapsed().as_millis() as u64,
+        result = format_args!("{hr:#x}"),
+        in_background = async_saves(),
+        "game save: update written"
+    );
+    hr
+}
+
+/// `LARP_ASYNC_SAVES` (on unless `0`): an update is written on a thread of
+/// ours and the call stays pending until it is on the disk, as on the
+/// console. Written at the call, each blob flushed to the disk, it held the
+/// title's thread as long as the disk took (thanos-larp measured 0.7 and
+/// 2.1 s at two autosaves; the idea is theirs, GPL-3.0).
+fn async_saves() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_ASYNC_SAVES").map_or(true, |v| v.trim() != "0"))
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -922,3 +1076,70 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// One test: the turns are the process's.
+    #[test]
+    fn updates_are_written_in_order_and_seen_by_what_follows() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut held: Vec<Turn> = (0..5).map(|_| Turn::take()).collect();
+        // One whose call never began gives its place up.
+        drop(held.remove(2));
+        let threads: Vec<_> = held
+            .into_iter()
+            .rev()
+            .map(|turn| {
+                let order = order.clone();
+                std::thread::spawn(move || {
+                    turn.wait();
+                    std::thread::sleep(Duration::from_millis(5));
+                    order.lock().unwrap().push(turn.0);
+                })
+            })
+            .collect();
+        written();
+        let seen = order.lock().unwrap().clone();
+        assert_eq!(seen.len(), 4, "written() came back before every update was done");
+        assert!(seen.is_sorted());
+        for t in threads {
+            t.join().unwrap();
+        }
+
+        // Two updates of one container through the title's calls, the
+        // handles closed at once: the second is what is read after them.
+        let root = std::env::temp_dir().join(format!("larp-save-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut queue = std::ptr::null();
+        assert_eq!(xasync::XTaskQueueCreate(0, 0, &mut queue), S_OK);
+        let mut blocks: Vec<Box<AsyncBlock>> = Vec::new();
+        for value in [b"first".as_slice(), b"second"] {
+            let update = give(Update {
+                name: "slot".into(),
+                dir: container_dir(&root, "slot"),
+                display: None,
+                changes: vec![("blob".into(), Some(value.to_vec()))],
+            });
+            // SAFETY: plain data; all zero is an idle block.
+            let mut block: Box<AsyncBlock> = Box::new(unsafe { std::mem::zeroed() });
+            block.queue = queue;
+            assert_eq!(submit_async(std::ptr::null_mut(), update, &mut *block), S_OK);
+            close_update(std::ptr::null_mut(), update);
+            blocks.push(block);
+        }
+        let container = Container { name: "slot".into(), dir: container_dir(&root, "slot") };
+        let blobs = read(&container, None).unwrap();
+        assert_eq!(blobs, [("blob".to_string(), b"second".to_vec())]);
+        for block in &mut blocks {
+            assert_eq!(xasync::XAsyncGetStatus(&mut **block, true), S_OK);
+            assert_eq!(submit_result(std::ptr::null_mut(), &mut **block), S_OK);
+        }
+        xasync::XTaskQueueCloseHandle(queue);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
