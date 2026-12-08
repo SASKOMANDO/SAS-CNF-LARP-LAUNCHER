@@ -111,6 +111,23 @@ fn pinned_version() -> Option<(u64, String)> {
         .clone()
 }
 
+/// The version a context is made of: the newest of major version `line` the card offers (3 or 4,
+/// the menu's choice), else [`pinned_version`]'s. `None`: the runtime picks the newest.
+pub(crate) fn version_of(line: u32) -> Option<u64> {
+    if line != 0 {
+        let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
+        if let Some((id, _)) = offered.iter().find(|(_, name)| of_line(name, line)) {
+            return Some(*id);
+        }
+    }
+    pinned_version().map(|(id, _)| id)
+}
+
+/// Whether the version `name` is of major version `line`.
+pub(crate) fn of_line(name: &str, line: u32) -> bool {
+    name.split('.').next().and_then(|major| major.parse().ok()) == Some(line)
+}
+
 /// `ffxConfigureDescFrameGeneration`.
 #[repr(C)]
 struct Configure {
@@ -288,9 +305,10 @@ pub(crate) fn wrap(
     let wanted = std::env::var("LARP_FSR_SWAPCHAIN_VERSION").ok().filter(|v| !v.trim().is_empty());
     let pick = match &wanted {
         Some(w) => offered.iter().find(|(_, name)| name.contains(w.trim())),
-        // Of the line the frame generation is of: the newest the card offers, or the one asked for.
+        // Of the line of the newest frame generation the card offers: the menu changes the version
+        // while the swap chain stays, and 4's carries 3.1 too, but 3's not 4.
         None => {
-            let generation = pinned_version().or_else(|| ffx::versions(ffx::CREATE_FRAMEGENERATION).into_iter().next());
+            let generation = ffx::versions(ffx::CREATE_FRAMEGENERATION).into_iter().next();
             let names: Vec<&str> = offered.iter().map(|(_, name)| name.as_str()).collect();
             same_line(generation.as_ref().map_or("3", |(_, name)| name), &names).map(|at| &offered[at])
         }
@@ -675,11 +693,17 @@ impl Context {
     }
 
     /// A context for pictures of `size` and `format`, from inputs of
-    /// `render` at most, with creation `flags` ([`flags`]).
-    pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
+    /// `render` at most, with creation `flags` ([`flags`]), of `pinned` version ([`version_of`]).
+    pub(crate) fn make(
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        render: [u32; 2],
+        flags: u32,
+        pinned: Option<u64>,
+    ) -> Result<Context, String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
         // One creation, with the chain made anew for it: the version of the headers, the
-        // pinned version if any (`LARP_FSR_FG_VERSION`), the backend.
+        // pinned version if any, the backend.
         let create = |pin: Option<u64>| -> Result<(u32, ffx::Context), String> {
             let mut backend = ffx::backend().ok_or("no host device")?;
             let mut over = OverrideVersion { header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut backend.header }, id: pin.unwrap_or(0) };
@@ -698,8 +722,7 @@ impl Context {
             let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
             Ok((result, handle))
         };
-        let pinned = pinned_version();
-        let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id))?;
+        let (mut result, mut handle) = create(pinned)?;
         if pinned.is_some() && (result != OK || handle.is_null()) {
             // The pin refused: the runtime's own pick, as without the switch.
             tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
@@ -883,7 +906,8 @@ mod tests {
     /// AMD's swap chain and frame generation as in the game, on a hidden
     /// window with a grey picture: the card stays, and no picture is black.
     /// `LARP_FSR_PATH` names AMD's files; `LARP_FSR_FG_PROXY=1`, and
-    /// `LARP_FSR_FG_VERSION` / `LARP_FSR_SWAPCHAIN_VERSION` as wanted.
+    /// `LARP_FSR_FG_VERSION` / `LARP_FSR_SWAPCHAIN_VERSION` as wanted. The
+    /// version is changed on the way, as in the F10 menu.
     #[test]
     #[ignore = "needs an AMD card, FidelityFX's files and no game running"]
     fn frames_are_generated_on_the_card() {
@@ -959,8 +983,14 @@ mod tests {
                 .unwrap();
             let pixels = pixels.unwrap();
             *PIXELS.lock().unwrap() = Some((pixels.clone(), Vec::new()));
-            let context = Context::make(size, format, render, flags(true, false, false, format)).unwrap();
-            println!("frame generation {} {} MB", context.provider, context.memory >> 20);
+            let make = |line| {
+                let made = Context::make(size, format, render, flags(true, false, false, format), version_of(line)).unwrap();
+                println!("frame generation {} {} MB", made.provider, made.memory >> 20);
+                made
+            };
+            let mut context = make(0);
+            // The one before, until lists that named it have run.
+            let mut before = None;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
@@ -976,6 +1006,14 @@ mod tests {
             for n in 1..=300u64 {
                 // A menu in between, and the world again.
                 let menu = (100..120).contains(&n);
+                // The version changed in the menu, as `crate::dlssfg` does it.
+                if let Some(line) = [(60, 3), (150, 4), (200, 3), (250, 4)].iter().find(|(at, _)| *at == n).map(|(_, line)| *line) {
+                    context.pause();
+                    before = Some(std::mem::replace(&mut context, make(line)));
+                }
+                if [63, 153, 203, 253].contains(&n) {
+                    drop(before.take());
+                }
                 allocator.Reset().unwrap();
                 list.Reset(&allocator, None).unwrap();
                 if menu {
@@ -995,7 +1033,7 @@ mod tests {
                         planes: [f32::MAX, 0.1],
                         fov: 1.0,
                         frame_ms: 20.0,
-                        reset: n == 1 || n == 120,
+                        reset: [1, 60, 120, 150, 200, 250].contains(&n),
                         position: [0.0; 3],
                         up: [0.0, 1.0, 0.0],
                         right: [1.0, 0.0, 0.0],
@@ -1035,6 +1073,167 @@ mod tests {
                 println!("generated {generated}: {} pictures, darkest {:?}, brightest {:?}", of.len(), of.iter().min(), of.iter().max());
                 assert!(of.len() > 200);
                 assert!(of.iter().all(|v| (100..=156).contains(v)), "a black or wrong picture: {of:?}");
+            }
+        }
+    }
+
+    /// Frames from files through the frame generation, without a swap chain: `LARP_FG_FILES` names a
+    /// folder of `frames.txt` (`width height render_width render_height`, then a line for each frame:
+    /// jitter x y, vectors' scale x y, the two planes, fov, ms, reset, position, up, right, forward)
+    /// and for frame `n` `picture-n.bin` (RGBA8), `depth-n.bin` (R32F), `vectors-n.bin` (RG16F), rows
+    /// tight. Each generated picture goes to `generated-n.bin`. `LARP_FSR_PATH` and
+    /// `LARP_FSR_FG_VERSION` as in the game.
+    #[test]
+    #[ignore = "needs FidelityFX's files, a folder of frames and no game running"]
+    fn frames_from_files() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let folder = std::path::PathBuf::from(std::env::var("LARP_FG_FILES").unwrap());
+        println!("{}", ffx::prepare().unwrap());
+        let text = std::fs::read_to_string(folder.join("frames.txt")).unwrap();
+        let mut lines = text.lines().map(|l| l.split_whitespace().map(|v| v.parse::<f32>().unwrap()).collect::<Vec<_>>());
+        let sizes = lines.next().unwrap();
+        let (size, render) = ([sizes[0] as u32, sizes[1] as u32], [sizes[2] as u32, sizes[3] as u32]);
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let host = crate::host::host().unwrap();
+        let device = &host.device;
+        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let written = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let texture = |size: [u32; 2], format, state| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(size[0]),
+                Height: size[1],
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            crate::dlssfg::texture(&desc, state).unwrap()
+        };
+        let kinds = [
+            ("picture", size, format, 4usize),
+            ("depth", render, DXGI_FORMAT_R32_FLOAT, 4),
+            ("vectors", render, DXGI_FORMAT_R16G16_FLOAT, 4),
+        ];
+        let inputs = kinds.map(|(_, size, format, _)| texture(size, format, read));
+        let output = texture(size, format, written);
+        let pitch = |width: u32, bytes: usize| (width as usize * bytes).next_multiple_of(256);
+        let buffer = |bytes: usize, heap, state| {
+            let heap = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain object creation; a buffer of these heaps may stay mapped.
+            unsafe {
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made).unwrap();
+                let made = made.unwrap();
+                let mut at = std::ptr::null_mut();
+                made.Map(0, None, Some(&mut at)).unwrap();
+                (made, at.cast::<u8>())
+            }
+        };
+        let ups = kinds.map(|(_, size, _, bytes)| {
+            buffer(pitch(size[0], bytes) * size[1] as usize, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)
+        });
+        let back = buffer(pitch(size[0], 4) * size[1] as usize, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        let context = Context::make(size, format, render, flags(true, false, false, format), version_of(0)).unwrap();
+        println!("frame generation {}", context.provider);
+        // SAFETY: plain object creation and calls on live objects of this test, each list run to its end; the mapped
+        // buffers hold the rows copied.
+        unsafe {
+            let in_texture = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let in_buffer = |buffer: &ID3D12Resource, size: [u32; 2], format, bytes| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: format,
+                            Width: size[0],
+                            Height: size[1],
+                            Depth: 1,
+                            RowPitch: pitch(size[0], bytes) as u32,
+                        },
+                    },
+                },
+            };
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            list.Close().unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            for (n, v) in lines.enumerate() {
+                allocator.Reset().unwrap();
+                list.Reset(&allocator, None).unwrap();
+                for ((kind, input), up) in kinds.iter().zip(&inputs).zip(&ups) {
+                    let (name, size, format, bytes) = *kind;
+                    let rows = std::fs::read(folder.join(format!("{name}-{n}.bin"))).unwrap();
+                    let row = size[0] as usize * bytes;
+                    assert_eq!(rows.len(), row * size[1] as usize);
+                    for (y, line) in rows.chunks(row).enumerate() {
+                        std::ptr::copy_nonoverlapping(line.as_ptr(), up.1.add(y * pitch(size[0], bytes)), row);
+                    }
+                    list.ResourceBarrier(&[crate::host::transition(input, read, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    list.CopyTextureRegion(&in_texture(input), 0, 0, 0, &in_buffer(&up.0, size, format, bytes), None);
+                    list.ResourceBarrier(&[crate::host::transition(input, D3D12_RESOURCE_STATE_COPY_DEST, read)]);
+                }
+                let three = |at: usize| [v[at], v[at + 1], v[at + 2]];
+                let frame = Frame {
+                    swap_chain: std::ptr::null_mut(),
+                    depth: &inputs[1],
+                    vectors: &inputs[2],
+                    picture: &inputs[0],
+                    output: &output,
+                    size,
+                    format,
+                    render,
+                    jitter: [v[0], v[1]],
+                    vectors_scale: [v[2], v[3]],
+                    planes: [v[4], v[5]],
+                    fov: v[6],
+                    frame_ms: v[7],
+                    reset: v[8] != 0.0,
+                    position: three(9),
+                    up: three(12),
+                    right: three(15),
+                    forward: three(18),
+                    hudless: None,
+                };
+                context.generate(&list, &frame).unwrap();
+                list.ResourceBarrier(&[crate::host::transition(&output, written, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyTextureRegion(&in_buffer(&back.0, size, format, 4), 0, 0, 0, &in_texture(&output), None);
+                list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_COPY_SOURCE, written)]);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                queue.Signal(&fence, n as u64 + 1).unwrap();
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while fence.GetCompletedValue() < n as u64 + 1 {
+                    assert!(std::time::Instant::now() < until, "the card does not answer: {:?}", device.GetDeviceRemovedReason());
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let row = size[0] as usize * 4;
+                let mut out = Vec::with_capacity(row * size[1] as usize);
+                for y in 0..size[1] as usize {
+                    out.extend_from_slice(std::slice::from_raw_parts(back.1.add(y * pitch(size[0], 4)), row));
+                }
+                std::fs::write(folder.join(format!("generated-{n}.bin")), out).unwrap();
             }
         }
     }

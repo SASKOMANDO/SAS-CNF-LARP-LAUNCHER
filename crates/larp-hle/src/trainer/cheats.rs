@@ -2849,7 +2849,6 @@ pub(crate) fn camera_point(cam_frame: *mut u8, _cam_mgr: usize, viewport: usize)
             if native_fov.is_finite() && (5.0..=160.0).contains(&native_fov) {
                 observed_fov = native_fov;
                 feed::set_camera_native_fov(native_fov);
-                larp_loader::cam_mouse::set_view_fov(native_fov);
             }
         }
         static FIRST_HIT: AtomicBool = AtomicBool::new(false);

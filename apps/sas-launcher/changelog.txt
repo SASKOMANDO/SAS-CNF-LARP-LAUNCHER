@@ -1,3 +1,10 @@
+1.4.2
+- No more ghosting on the character or the car when you turn the mouse fast with frame generation, on FSR 3.1 cards too.
+- FSR 3.1 and FSR 4 frame generation can be switched in the F10 menu while you play.
+- Leaving first person on foot keeps looking where you looked.
+- The scope sensitivity in CONTROLS works; before it changed nothing.
+- The slim jim and the key cloner at car doors work with the mouse.
+
 1.4.1
 - FSR frame generation no longer makes the picture flash black when the output resolution is below 4K.
 - FSR 4 frame generation works on RX 9000 cards again: less ghosting. 1.4 always ran 3.1.

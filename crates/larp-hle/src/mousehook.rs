@@ -136,8 +136,9 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         (dx, dy, mnk::mouse_sensitivity(), mnk::mouse_invert_y())
     } else if larp_loader::cam_mouse::look_hold() {
         // Ours turns the camera itself; here the title is only told the player
-        // looks, so it does not swing the camera back behind them.
-        if larp_loader::cam_mouse::active() && !is_radial_wheel_active() {
+        // looks, so it does not swing the camera back behind them. Not while aiming: the camera
+        // stays then anyway, and the title takes it for an aim that moves and keeps the reticle open.
+        if larp_loader::cam_mouse::active() && !larp_loader::cam_mouse::aiming() && !is_radial_wheel_active() {
             let base = BASE.load(Ordering::Relaxed);
             // SAFETY: as below: the live block, and the engine clock in `.data`.
             unsafe { looked_now(base, block) };

@@ -124,6 +124,42 @@ pub fn seat_minigame() -> bool {
     READY.load(Ordering::Relaxed) && IN_SEAT.load(Ordering::Relaxed) && !IN_VEHICLE.load(Ordering::Relaxed)
 }
 
+/// The camera's own right stick actions. The title keeps them live on foot,
+/// in every vehicle and in its menus (the logs of 2026-12-04), and lets go of
+/// them while the stick is a position in a minigame, as when hotwiring.
+const LOOK: [u32; 2] = [joaat("INPUT_LOOK_LR"), joaat("INPUT_LOOK_UD")];
+/// A menu that has the right stick: no minigame, the stick scrolls there.
+const MENU_STICK: [u32; 2] = [joaat("INPUT_GAME_MENU_RIGHT_AXIS_X"), joaat("INPUT_GAME_MENU_RIGHT_AXIS_Y")];
+/// So many readings in a row (30 ms each) make a minigame: a change of
+/// context may let the camera's actions go for a moment.
+const DOOR_READINGS: u32 = 3;
+static AT_DOOR: AtomicBool = AtomicBool::new(false);
+
+/// On foot with the right stick taken from the camera: opening a car with the
+/// slim jim or the key cloner, where the stick is held at an angle until the
+/// ring is full. On unless `SAS_DOOR_MINIGAME=0`.
+pub fn door_minigame() -> bool {
+    READY.load(Ordering::Relaxed) && AT_DOOR.load(Ordering::Relaxed)
+}
+
+/// What [`door_minigame`] goes by: the state as it was read, and how many
+/// readings in a row it has held.
+#[derive(Clone, Copy, Default)]
+struct Door {
+    /// The camera's actions were found, and neither is live.
+    look_off: bool,
+    seat: bool,
+    vehicle: bool,
+    wheel: bool,
+    /// A menu with tabs, a shop, the map, or one that has the right stick.
+    menu: bool,
+}
+
+/// The readings in a row that are a minigame's, with this one.
+fn door_readings(before: u32, d: Door) -> u32 {
+    if d.look_off && !d.seat && !d.vehicle && !d.wheel && !d.menu { before.saturating_add(1) } else { 0 }
+}
+
 /// In a vehicle, as the title's actions say; `None` until they can be read.
 pub fn in_vehicle() -> Option<bool> {
     READY.load(Ordering::Relaxed).then(|| IN_VEHICLE.load(Ordering::Relaxed))
@@ -215,6 +251,10 @@ pub fn start(base: usize) {
         let mut shop_at = [0usize; SHOP.len()];
         let mut menu_tabs_at = [0usize; MENU_TABS.len()];
         let mut map_at = [0usize; MAP.len()];
+        let mut look_at = [0usize; LOOK.len()];
+        let mut menu_stick_at = [0usize; MENU_STICK.len()];
+        let mut at_door = 0u32;
+        let door_on = std::env::var_os("SAS_DOOR_MINIGAME").is_none_or(|v| v != "0");
         let mut watched_at = [0usize; WATCHED.len()];
         let mut was_watched = String::new();
         let mut was_shop = (false, false);
@@ -318,6 +358,24 @@ pub fn start(base: usize) {
                 tracing::info!(shop, menu, tab_menu, "game context: shop / tab menu");
                 was_shop = (shop, tab_menu);
             }
+            let look = [find(base, LOOK[0], &mut look_at[0]), find(base, LOOK[1], &mut look_at[1])];
+            at_door = door_readings(
+                at_door,
+                Door {
+                    look_off: look.iter().all(|&a| a != 0 && !live(a)),
+                    seat,
+                    vehicle: veh,
+                    wheel,
+                    menu: shop
+                        || tab_menu
+                        || map
+                        || MENU_STICK.iter().zip(menu_stick_at.iter_mut()).any(|(&id, at)| live(find(base, id, at))),
+                },
+            );
+            let door = door_on && at_door >= DOOR_READINGS;
+            if door != AT_DOOR.swap(door, Ordering::Relaxed) {
+                tracing::info!(door, menu, "game context: the right stick is a minigame's (a car's door)");
+            }
             IN_MENU.store(menu, Ordering::Relaxed);
             IN_VEHICLE.store(veh, Ordering::Relaxed);
             IN_WHEEL.store(wheel, Ordering::Relaxed);
@@ -330,8 +388,8 @@ pub fn start(base: usize) {
     });
 }
 
-/// F9 (research): logs the names of the actions live right now, and those
-/// that went live or quiet since the last F9 (names from the Vertex kit).
+/// Research: logs the names of the actions live right now, and those
+/// that went live or quiet since the last time (names from the Vertex kit).
 pub fn dump_live() {
     static NAMES: &str = include_str!("game_actions.txt");
     static LAST: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
@@ -353,6 +411,46 @@ pub fn dump_live() {
     let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let came: Vec<String> = live_ids.iter().filter(|id| !last.contains(id)).map(|&id| name(id)).collect();
     let went: Vec<String> = last.iter().filter(|id| !live_ids.contains(id)).map(|&id| name(id)).collect();
-    tracing::info!(live = live_ids.len(), came = %came.join(" "), went = %went.join(" "), "F9 live actions");
+    tracing::info!(live = live_ids.len(), came = %came.join(" "), went = %went.join(" "), "live actions");
     *last = live_ids;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How many readings of `d` in a row make a minigame, of at most ten.
+    fn after(d: Door) -> Option<usize> {
+        let mut n = 0;
+        (1..=10).find(|_| {
+            n = door_readings(n, d);
+            n >= DOOR_READINGS
+        })
+    }
+
+    #[test]
+    fn the_stick_at_a_car_door_is_a_minigame() {
+        let door = Door { look_off: true, ..Door::default() };
+        assert_eq!(after(door), Some(DOOR_READINGS as usize));
+        // The camera has the stick, or something else does.
+        for other in [
+            Door::default(),
+            Door { seat: true, ..door },
+            Door { vehicle: true, ..door },
+            Door { wheel: true, ..door },
+            Door { menu: true, ..door },
+        ] {
+            assert_eq!(after(other), None);
+        }
+        // It ends at the first reading with the camera's actions back.
+        assert_eq!(door_readings(50, Door::default()), 0);
+    }
+
+    #[test]
+    fn the_actions_are_the_titles() {
+        let names = include_str!("game_actions.txt");
+        for id in LOOK.iter().chain(&MENU_STICK) {
+            assert!(names.contains(&format!("{id:08X} INPUT_")), "{id:08X}");
+        }
+    }
 }

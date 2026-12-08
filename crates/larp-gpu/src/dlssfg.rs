@@ -156,8 +156,8 @@ impl Generator {
 /// The count last given to [`ask`].
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
-/// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 0 the
-/// default.
+/// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 and 4
+/// FSR of that major version, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// [`prepare`]'s findings by generator: the most frames it generates to one
@@ -198,7 +198,7 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
 fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
         1 => Generator::Dlss,
-        2 => Generator::Fsr,
+        2..=4 => Generator::Fsr,
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
     }
@@ -229,13 +229,14 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR; `None`: the default, DLSS where it
-/// can generate, else FSR), from any thread at any time; taken at the
-/// title's next present.
+/// Asks for a generator (1 DLSS, 2 FSR, 3 FSR 3.1, 4 FSR 4; `None`: the
+/// default, DLSS where it can generate, else FSR), from any thread at any
+/// time; taken at the title's next present. A version of FSR the card does
+/// not have is the one it runs without a choice ([`status`] says so).
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1 | 2)) => n,
+            Some(n @ 1..=4) => n,
             _ => 0,
         },
         Relaxed,
@@ -280,6 +281,11 @@ pub fn status() -> String {
             Generator::Fsr => larp_core::i18n::format("status.fg_fsr_active", &[&count, &(count + 1), &fsr_version()]),
         }
     };
+    let line = fsr_line();
+    if line != 0 && FSR_VERSIONS.get().is_some_and(|v| !v.iter().any(|name| crate::fsrfg::of_line(name, line))) {
+        said.push(' ');
+        said.push_str(&larp_core::i18n::format("status.fg_no_version", &[&line]));
+    }
     if asked > most {
         said.push(' ');
         said.push_str(&larp_core::i18n::format("status.fg_most", &[&(most + 1)]));
@@ -300,6 +306,21 @@ fn fsr_version() -> String {
 /// FSR frame generation context made, if one was.
 pub(crate) fn fsr_version_made() -> Option<String> {
     held(&FSR_RUNS).clone()
+}
+
+/// The major version of FSR frame generation asked for; 0: none named.
+fn fsr_line() -> u32 {
+    match ASKED_GENERATOR.load(Relaxed) {
+        line @ (3 | 4) => line,
+        _ => 0,
+    }
+}
+
+/// The version a context of FSR's is made of now, asked of the runtime once for each choice.
+fn fsr_version_wanted() -> Option<u64> {
+    static OF: [OnceLock<Option<u64>>; 3] = [const { OnceLock::new() }; 3];
+    let line = fsr_line();
+    *OF[line.saturating_sub(2) as usize].get_or_init(|| crate::fsrfg::version_of(line))
 }
 
 /// What was asked for.
@@ -915,6 +936,8 @@ struct Made {
     render: [u32; 2],
     /// FSR's creation flags ([`crate::fsrfg::flags`]); 0 for DLSS.
     flags: u32,
+    /// FSR's version ([`crate::fsrfg::version_of`]); none for DLSS.
+    version: Option<u64>,
 }
 
 /// A generator's feature: NGX's, or AMD's context.
@@ -1303,7 +1326,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
     memory("right before the frame generation feature is made");
     let of = match made.generator {
         Generator::Dlss => make_ngx(list, picture, render).map(Of::Ngx),
-        Generator::Fsr => match crate::fsrfg::Context::make([picture.0, picture.1], DXGI_FORMAT(picture.2), render, made.flags) {
+        Generator::Fsr => match crate::fsrfg::Context::make([picture.0, picture.1], DXGI_FORMAT(picture.2), render, made.flags, made.version) {
             Ok(context) => Some(Of::Fsr(context)),
             Err(why) => {
                 tracing::error!(
@@ -1736,6 +1759,10 @@ fn queue_shown(
                 crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format)
             }
         },
+        version: match generator {
+            Generator::Dlss => None,
+            Generator::Fsr => fsr_version_wanted(),
+        },
     };
     if p.refused == Some(wanted) {
         return aside(p, failed);
@@ -1747,6 +1774,14 @@ fn queue_shown(
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = p.earlier.unwrap_or(view);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
+    // AMD's swap chain is off the context that goes before the next one is configured onto it:
+    // when the old one is let go it must not switch the new one off.
+    if feature.is_none()
+        && let Some(old) = &p.feature
+        && let Of::Fsr(context) = &old.of
+    {
+        context.pause();
+    }
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
@@ -1848,6 +1883,31 @@ fn queue_shown(
                             hudless: hudless.as_ref(),
                         };
                         failure = context.generate(list, &frame).err();
+                        let mut values = [0.0; 21];
+                        let reset = f32::from(u8::from(reset));
+                        let parts: [&[f32]; 8] = [
+                            &inputs.jitter,
+                            &inputs.vectors_scale,
+                            &inputs.planes,
+                            &[inputs.fov, frame_ms, reset],
+                            &position,
+                            &up,
+                            &right,
+                            &forward,
+                        ];
+                        for (to, from) in values.iter_mut().zip(parts.into_iter().flatten()) {
+                            *to = *from;
+                        }
+                        let given = crate::fgrecord::Given {
+                            picture: &pictures.kept,
+                            depth: &inputs.copies.depth,
+                            vectors: &inputs.copies.vectors,
+                            size,
+                            render: inputs.render,
+                            vectors_size: inputs.vectors_size,
+                            values,
+                        };
+                        crate::fgrecord::take(host, list, &given);
                     }
                 }
                 let to_show: Vec<_> = pictures
@@ -1867,6 +1927,9 @@ fn queue_shown(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
+    if ran {
+        crate::fgrecord::ran(&p.fence, p.sent);
+    }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {

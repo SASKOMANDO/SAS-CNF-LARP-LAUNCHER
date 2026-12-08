@@ -2118,6 +2118,59 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The title's set-up of a viewport from a camera frame as it was, and
+/// where the frame's forward and field of view are
+/// (`larp_game::hooks::CameraFrame`).
+static CAMERA_FRAME_SET: AtomicUsize = AtomicUsize::new(0);
+static CAMERA_FRAME_FORWARD: AtomicUsize = AtomicUsize::new(0);
+static CAMERA_FRAME_FOV: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `(viewport, frame)`: the mouse's side is told the view, then
+/// the set-up as it was.
+extern "system" fn camera_frame_set(viewport: usize, frame: usize) -> usize {
+    // SAFETY: the live frame the set-up is called with; the offsets are this build's.
+    let (forward, fov) = unsafe {
+        (
+            ((frame + CAMERA_FRAME_FORWARD.load(Ordering::Relaxed)) as *const [f32; 3]).read_unaligned(),
+            ((frame + CAMERA_FRAME_FOV.load(Ordering::Relaxed)) as *const f32).read_unaligned(),
+        )
+    };
+    larp_loader::cam_mouse::set_view(forward, fov);
+    // SAFETY: what the detour stored before this could be reached, with its arguments.
+    let original: extern "system" fn(usize, usize) -> usize = unsafe { std::mem::transmute(CAMERA_FRAME_SET.load(Ordering::Acquire)) };
+    original(viewport, frame)
+}
+
+/// Detours the title's set-up of a viewport in the image at `base`, if it
+/// is a build we have it for, and takes out its limit on the turn between
+/// two frames, which makes the motion vectors of fast turns wrong
+/// (`LARP_TURN_LIMIT=1` leaves it). Call before the title runs.
+pub fn camera_frame(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.camera_frame) else {
+        tracing::warn!("hook: none for this build (camera frame): the motion vectors of fast turns stay short");
+        return;
+    };
+    if std::env::var_os("LARP_TURN_LIMIT").is_some_and(|v| v == "1") {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is left (LARP_TURN_LIMIT)");
+    } else {
+        let l = p.turn_limit;
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+        // code runs yet; a conditional jump becomes nops of its length: the way of a slow turn.
+        match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+            Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+            Err(e) => tracing::warn!("hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short", l.rva),
+        }
+    }
+    CAMERA_FRAME_FORWARD.store(p.forward, Ordering::Release);
+    CAMERA_FRAME_FOV.store(p.fov, Ordering::Release);
+    let f = &p.set;
+    // SAFETY: as above; the hook has the set-up's signature.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, camera_frame_set as *const () as usize, &CAMERA_FRAME_SET) } {
+        Ok(()) => tracing::debug!("hook: the camera frame at title+{:#x} (view direction, scope zoom)", f.rva),
+        Err(e) => tracing::warn!("hook: the camera frame at title+{:#x} not placed: {e}; the mouse does not know the zoom", f.rva),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's

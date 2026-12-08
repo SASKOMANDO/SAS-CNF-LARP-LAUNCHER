@@ -1285,6 +1285,7 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    pub camera_frame: Option<CameraFrame>,
     pub weather: Option<Weather>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
@@ -1997,6 +1998,14 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    camera_frame: Some(CameraFrame {
+        // push r15, r14, rsi, rdi, rbx.
+        set: Function { rva: 0x87_4E80, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+        forward: 0x10,
+        fov: 0x50,
+        // ja +326h becomes nops.
+        turn_limit: Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] },
+    }),
     weather: Some(Weather {
         // `mov r8b, 1` -> `mov r8b, bl` inside SET_WEATHER_TYPE (honors bPersist=0 on overtime transitions).
         overtime_persist_patch: Load {
@@ -2150,6 +2159,25 @@ pub struct FirstPerson {
     /// that holds the view mode, a u32 at `view_mode_at` in it.
     pub view_state: usize,
     pub view_mode_at: usize,
+}
+
+/// The title's set-up of a viewport from the frame its cameras made,
+/// `(viewport, frame)`, once a frame. The viewport keeps the last frame's
+/// camera (+0x830), from which the motion vectors are made.
+#[derive(Debug, Clone, Copy)]
+pub struct CameraFrame {
+    pub set: Function,
+    /// In the frame: the camera's forward (three floats, z up).
+    pub forward: usize,
+    /// In the frame: the vertical field of view (degrees, f32).
+    pub fov: usize,
+    /// The jump to where the last frame's camera is turned towards this one
+    /// when the turn between them is above a rate (about 330 degrees a
+    /// second) times the frame's time. The motion vectors of such a frame
+    /// are short: at 30 degrees a frame 105 pixels where 530 are true
+    /// (frames recorded in the title, 2026-12-08). Upscalers and frame
+    /// generation take them for the truth and draw things twice.
+    pub turn_limit: Load,
 }
 
 /// Dynamic weather progression and seasonal schedule fixes (`apps/larp`

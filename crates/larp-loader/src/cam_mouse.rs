@@ -119,6 +119,11 @@ pub fn set_aim(on: bool) {
 
 static FIRE: AtomicBool = AtomicBool::new(false);
 
+/// Aiming, or firing from the hip.
+pub fn aiming() -> bool {
+    AIM.load(Ordering::Relaxed) || FIRE.load(Ordering::Relaxed)
+}
+
 /// The left button is held on foot (firing from the hip): the title goes into its aim
 /// camera and, when firing stops, re-aligns the follow camera as after aim. Marks the
 /// edge so that re-alignment is skipped too; turns keep the plain speed.
@@ -180,13 +185,152 @@ pub fn sens() -> f32 {
 /// each frame from the title's camera frame.
 static VIEW_FOV: AtomicU32 = AtomicU32::new(0);
 
-/// The camera's vertical field of view this frame, in degrees.
-pub fn set_view_fov(degrees: f32) {
-    VIEW_FOV.store(degrees.to_bits(), Ordering::Relaxed);
+/// The way the camera looks (heading, `f32` bits; NaN: not known).
+static VIEW_HEADING: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
+
+/// The camera of this frame: its forward (z up), and its vertical field of
+/// view in degrees. From the title's camera frame, before it is drawn.
+pub fn set_view(forward: [f32; 3], degrees: f32) {
+    if degrees.is_finite() && (1.0..=160.0).contains(&degrees) {
+        let before = f32::from_bits(VIEW_FOV.swap(degrees.to_bits(), Ordering::Relaxed));
+        log_aim(before, degrees);
+    }
+    // Straight up or down has no heading.
+    let heading = if forward[0].hypot(forward[1]) > 0.05 { (-forward[0]).atan2(forward[1]) } else { f32::NAN };
+    VIEW_HEADING.store(heading.to_bits(), Ordering::Relaxed);
 }
 
-/// Below this field of view (degrees) the aim is a zoomed scope's.
-const SCOPE_FOV: f32 = 35.0;
+/// An angle in -pi..=pi.
+fn wrapped(angle: f32) -> f32 {
+    use std::f32::consts::PI;
+    (angle + PI).rem_euclid(2.0 * PI) - PI
+}
+
+/// How long after first person ended the follow camera is held to where the
+/// player looked: the title makes a new one, or two, behind a short cut.
+const LEFT_MS: u128 = 600;
+/// And how long the first-person camera may still be the one turned.
+const LEFT_FIRST_MS: u128 = 150;
+
+/// Leaving first person on foot, the title's follow camera started out
+/// looking the other way (the user, 2026-12-08): it is turned to where the
+/// first-person one looked. What a follow camera's heading is next to the
+/// way it looks is learned from it while the view is the follow camera's.
+struct Leaving {
+    /// First person is on, and the camera whose turn was last called in it.
+    first: bool,
+    first_out: usize,
+    /// When it ended, and the heading the follow camera is to have.
+    left: Option<(Instant, f32)>,
+    /// When it last ended.
+    ended: Option<Instant>,
+    /// The follow camera's heading less the view's: learned, and the one
+    /// that was seen so many times in a row.
+    offset: Option<f32>,
+    seen: (f32, u32),
+    logged: bool,
+}
+
+static LEAVING: Mutex<Leaving> =
+    Mutex::new(Leaving { first: false, first_out: 0, left: None, ended: None, offset: None, seen: (0.0, 0), logged: true });
+
+impl Leaving {
+    fn set_first(&mut self, on: bool, on_foot: bool, view: f32, now: Instant) {
+        if std::mem::replace(&mut self.first, on) == on {
+            return;
+        }
+        self.seen.1 = 0;
+        self.left = None;
+        if !on {
+            self.ended = Some(now);
+            self.left = self.offset.filter(|_| on_foot && view.is_finite()).map(|o| (now, wrapped(view + o)));
+            self.logged = false;
+        }
+    }
+
+    /// A follow camera at `out` is turned: it had `had` while the view
+    /// looked `view`, and is about to have `to`, the mouse's `turn` in it.
+    /// What to add.
+    fn turn(&mut self, out: usize, had: f32, view: f32, to: f32, turn: f32, on_foot: bool, now: Instant) -> f32 {
+        if self.first {
+            self.first_out = out;
+            return 0.0;
+        }
+        if !(had.is_finite() && to.is_finite()) {
+            return 0.0;
+        }
+        if let Some((since, wanted)) = self.left {
+            let ms = now.duration_since(since).as_millis();
+            if ms >= LEFT_MS || !on_foot {
+                self.left = None;
+                return 0.0;
+            }
+            if out == self.first_out && ms < LEFT_FIRST_MS {
+                return 0.0;
+            }
+            let wanted = wrapped(wanted + turn);
+            self.left = Some((since, wanted));
+            return wrapped(wanted - to);
+        }
+        let settled = self.ended.is_none_or(|t| now.duration_since(t).as_secs() >= 2);
+        let offset = wrapped(had - view);
+        if !on_foot || !settled || !offset.is_finite() {
+            self.seen.1 = 0;
+        } else if self.seen.1 == 0 || wrapped(offset - self.seen.0).abs() > 0.05 {
+            self.seen = (offset, 1);
+        } else {
+            self.seen.1 += 1;
+            // A convention is a whole number of quarter turns; the rest is
+            // the camera standing beside the player.
+            let quarter = (offset / std::f32::consts::FRAC_PI_2).round() * std::f32::consts::FRAC_PI_2;
+            if self.seen.1 >= 20 && wrapped(offset - quarter).abs() < 0.35 && self.offset != Some(quarter) {
+                tracing::info!(offset = quarter, seen = offset, "mouse direct: the follow camera's heading next to the view's");
+                self.offset = Some(quarter);
+            }
+        }
+        0.0
+    }
+}
+
+/// The title's first-person view is on or off, from its camera thread.
+pub fn set_first_person(on: bool) {
+    let mut l = LEAVING.lock().unwrap_or_else(|e| e.into_inner());
+    if l.first != on {
+        let view = f32::from_bits(VIEW_HEADING.load(Ordering::Relaxed));
+        l.set_first(on, !in_car(), view, Instant::now());
+        tracing::info!(on, view, to = l.left.map(|l| l.1), "mouse direct: first person");
+    }
+}
+
+/// How long after the right button went down the title's aim camera is there.
+const AIMED_MS: u128 = 700;
+
+/// Whether an aim brings the title's aim camera, which is closer: the field of view as the right
+/// button went down and [`AIMED_MS`] later, with the follow camera's mode (2 on foot: inside a
+/// shop, where the user saw only half an aim on 2026-12-08). The first 60 aims.
+fn log_aim(before: f32, now: f32) {
+    static FROM: Mutex<Option<(Instant, f32)>> = Mutex::new(None);
+    static LOGGED: AtomicUsize = AtomicUsize::new(0);
+    let mut from = FROM.lock().unwrap_or_else(|e| e.into_inner());
+    if !AIM.load(Ordering::Relaxed) {
+        *from = None;
+        return;
+    }
+    let (since, was) = *from.get_or_insert((Instant::now(), before));
+    if was == 0.0 || since.elapsed().as_millis() < AIMED_MS {
+        return;
+    }
+    // Once for each time the button is held.
+    *from = Some((since, 0.0));
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 60 {
+        tracing::info!(mode = mode(), fov_before = was, fov_now = now, "mouse direct: an aim");
+    }
+}
+
+/// The field of view of a plain aim (degrees; a submachine gun's was 35.1, 2026-12-08).
+const AIM_FOV: f32 = 35.0;
+/// Below this one the aim is a zoomed scope's: well under a plain aim's, so no gun's falls on both sides.
+const SCOPE_FOV: f32 = 25.0;
 
 /// The aim's speed: in a zoomed scope times the launcher's scope setting
 /// and the zoom (a 10 degree scope turns at 10/35 of a 35 degree one), so
@@ -195,7 +339,7 @@ fn aim_speed() -> f32 {
     let fov = f32::from_bits(VIEW_FOV.load(Ordering::Relaxed));
     let aim = sens() * aim_scale();
     if fov.is_finite() && fov > 1.0 && fov < SCOPE_FOV {
-        aim * larp_core::controls::with(|c| c.mouse.scope) * fov / SCOPE_FOV
+        aim * larp_core::controls::with(|c| c.mouse.scope) * fov / AIM_FOV
     } else {
         aim
     }
@@ -243,6 +387,8 @@ thread_local! {
     /// The camera the first turn of the frame was called for, and what the
     /// mouse turned it. The title calls both turns one after the other.
     static TURNED: std::cell::Cell<(usize, f32, f32)> = const { std::cell::Cell::new((0, 0.0, 0.0)) };
+    /// The same for the turn of [`Leaving`], which both turns take.
+    static CARRIED: std::cell::Cell<(usize, f32)> = const { std::cell::Cell::new((0, 0.0)) };
 }
 
 /// When the title last wanted to keep a camera on its point ([`KEEP_POINT_RETURN`]).
@@ -367,7 +513,7 @@ fn count_site(sp: usize, now: Instant) {
     }
 }
 
-extern "system" fn on_angles(sp: usize, out: usize) {
+extern "system" fn on_angles(sp: usize, out: usize, current: usize) {
     let (tx, ty) = (TOTAL_X.load(Ordering::Relaxed), TOTAL_Y.load(Ordering::Relaxed));
     let now = Instant::now();
     count_site(sp, now);
@@ -446,7 +592,32 @@ extern "system" fn on_angles(sp: usize, out: usize) {
             "mouse trace"
         );
     }
-    if !fresh || (dx == 0 && dy == 0) {
+    // The turn's fifth argument, a float in the caller's frame.
+    let heading_change = (sp + 0x28) as *mut f32;
+    let moved = fresh && (dx != 0 || dy != 0);
+    if site == FOLLOW_CALL_RETURN {
+        let turn = if moved { -(dx as f32) * if AIM.load(Ordering::Relaxed) { aim_speed() } else { sens() } } else { 0.0 };
+        let view = f32::from_bits(VIEW_HEADING.load(Ordering::Relaxed));
+        // SAFETY: the angles the turn starts from and those it writes, and the change it is given.
+        let (had, to) = unsafe { ((out as *const f32).read_volatile(), (current as *const f32).read() + heading_change.read() + turn) };
+        let on_foot = !in_car();
+        let mut l = LEAVING.lock().unwrap_or_else(|e| e.into_inner());
+        let more = l.turn(out, had, view, to, turn, on_foot, now);
+        if more != 0.0 && !std::mem::replace(&mut l.logged, true) {
+            tracing::info!(had, to, turned = more, "mouse direct: out of first person, the follow camera is turned to where the player looked");
+        }
+        drop(l);
+        CARRIED.set((out - FIRST_ANGLES, more));
+        // SAFETY: the fifth argument.
+        unsafe { heading_change.write(heading_change.read() + more) };
+    } else {
+        let (camera, more) = CARRIED.take();
+        if camera == out - SECOND_ANGLES {
+            // SAFETY: the fifth argument.
+            unsafe { heading_change.write(heading_change.read() + more) };
+        }
+    }
+    if !moved {
         return;
     }
     let k = if AIM.load(Ordering::Relaxed) { aim_speed() } else { sens() };
@@ -659,9 +830,38 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{KEPT, LOOK_INPUT, LOOKS, TURNED, direct_in, now_ms, tell_point};
+    use super::{KEPT, LOOK_INPUT, LOOKS, Leaving, TURNED, direct_in, now_ms, tell_point, wrapped};
     use std::sync::atomic::Ordering;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn out_of_first_person_the_camera_looks_where_the_player_did() {
+        use std::f32::consts::PI;
+        let mut l = Leaving { first: false, first_out: 0, left: None, ended: None, offset: None, seen: (0.0, 0), logged: true };
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // The follow camera's heading is the view's turned round (and it stands a little aside).
+        for n in 0..30 {
+            let view = n as f32 * 0.3;
+            assert_eq!(l.turn(1, wrapped(view + PI + 0.1), view, 0.0, 0.0, true, at(0)), 0.0);
+        }
+        assert!(wrapped(l.offset.unwrap() - PI).abs() < 1e-5);
+        l.set_first(true, true, 0.0, at(100));
+        assert_eq!(l.turn(2, 0.5, 0.5, 0.5, 0.0, true, at(200)), 0.0);
+        l.set_first(false, true, 1.0, at(300));
+        // The first-person camera is left alone, the new one turned, and only once.
+        assert_eq!(l.turn(2, 1.0, 1.0, 1.0, 0.0, true, at(310)), 0.0);
+        let more = l.turn(3, 0.0, 1.0, 1.0, 0.0, true, at(340));
+        assert!(wrapped(1.0 + more - (1.0 + PI)).abs() < 1e-5);
+        // The mouse still turns it.
+        let to = wrapped(1.0 + PI + 0.2);
+        assert!(l.turn(3, 0.0, 1.0, to, 0.2, true, at(370)).abs() < 1e-5);
+        assert_eq!(l.turn(3, 0.0, 1.0, 0.0, 0.0, true, at(1000)), 0.0);
+        // In a vehicle it is the title's.
+        l.set_first(true, false, 0.0, at(2000));
+        l.set_first(false, false, 1.0, at(3000));
+        assert_eq!(l.turn(4, 0.0, 1.0, 1.0, 0.0, false, at(3100)), 0.0);
+    }
 
     #[test]
     fn the_kept_point_moves_with_the_mouse() {

@@ -37,6 +37,7 @@ pub fn on() -> bool {
 pub unsafe fn selecting(mode: *mut u32) {
     // SAFETY: the caller's view mode.
     let now = unsafe { mode.read_unaligned() };
+    larp_loader::cam_mouse::set_first_person(on());
     if on() {
         if now != FIRST_PERSON {
             if !HELD.swap(true, Ordering::Relaxed) {

@@ -671,11 +671,14 @@ impl Mouse {
                 Context::Menu => false,
                 _ => key_down(0x09),
             };
+            // Hotwiring, or a car's door (the slim jim, the key cloner): the
+            // mouse is the right stick, held where it was pushed.
+            let stick_game = game_context::seat_minigame() || (game_context::door_minigame() && !wheel_key);
             let direct = cam_mouse::hooked()
                 && !wheel_key
                 && !steering
                 && !game_context::in_wheel()
-                && !game_context::seat_minigame()
+                && !stick_game
                 && cam_mouse::known_camera();
             // Looking behind (R3 held, C) is the title's own turn of the camera:
             // while it lasts the mouse turns nothing, the stick is not nudged
@@ -690,10 +693,19 @@ impl Mouse {
             cam_mouse::set_aim(key_down(0x02));
             let firing = context == Context::Foot && key_down(0x01);
             cam_mouse::set_fire(firing);
+            // The right stick's keys (I J K L) are there for minigames: what the
+            // title has live then is logged, once for each press.
+            static STICK_KEYS: AtomicBool = AtomicBool::new(false);
+            let stick_keys = self.mouse_locked && context == Context::Foot && [0x49, 0x4a, 0x4b, 0x4c].into_iter().any(key_down);
+            if stick_keys && !STICK_KEYS.swap(stick_keys, Ordering::Relaxed) {
+                game_context::dump_live();
+            } else if !stick_keys {
+                STICK_KEYS.store(false, Ordering::Relaxed);
+            }
             static HELD: Mutex<Option<(f32, f32, i64, i64)>> = Mutex::new(None);
-            let seat_game = self.mouse_locked && game_context::seat_minigame();
+            let stick_game = self.mouse_locked && stick_game;
             let mut held = lock(&HELD);
-            if !seat_game {
+            if !stick_game {
                 *held = None;
             }
             static STEER: Mutex<Option<(f32, f32, i64, i64, Instant)>> = Mutex::new(None);
@@ -718,8 +730,8 @@ impl Mouse {
             }
             flight = *steer;
             drop(steer);
-            if seat_game {
-                // Hotwiring and the like: the mouse holds the right stick where it was
+            if stick_game {
+                // Hotwiring, a car's door and the like: the mouse holds the right stick where it was
                 // pushed (no camera, no keepalive), as a pad's stick held at an angle.
                 let (tx, ty) = cam_mouse::totals();
                 let (mut x, mut y, lx, ly) = held.unwrap_or((0.0, 0.0, tx, ty));
