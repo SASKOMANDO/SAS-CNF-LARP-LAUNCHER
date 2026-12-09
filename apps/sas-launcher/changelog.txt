@@ -1,3 +1,11 @@
+1.6
+- Higher fps on AMD cards: the game's shaders do the same work with fewer steps.
+- The fps no longer stays low after you change frame generation or the FSR quality.
+- Much smaller hitches when you aim and fire.
+- A crash that could come after about half an hour of play is fixed.
+- The shaders are prepared again once at the first start.
+- The gains come from larpcity and SousaTrashBin's larp.
+
 1.5
 - Fewer stutters when you drive fast: the game's data is loaded and kept track of with less work.
 - Game saves are written in the background, so an autosave no longer stops the picture.

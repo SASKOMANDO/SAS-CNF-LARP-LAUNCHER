@@ -2022,6 +2022,21 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(lanes = max, "host device: shaders translated for waves of this many lanes");
             larp_shader::emit::set_host_max_wave(max);
         }
+        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        if device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS4,
+                (&raw mut o4).cast(),
+                size_of_val(&o4) as u32,
+            )
+            .is_ok()
+        {
+            // (`LARP_NATIVE_F16=0`: emulated with 32-bit operations, as before)
+            let native_16bit = o4.Native16BitShaderOpsSupported.as_bool()
+                && std::env::var("LARP_NATIVE_F16").map_or(true, |v| v.trim() != "0");
+            tracing::info!(native_16bit, "host device: native 16-bit shader ops");
+            larp_shader::emit::set_host_native16(native_16bit);
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -2109,6 +2124,12 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(
                 programs,
                 "shader translation: killed pixels leave at the kill, not with their quad (LARP_NO_LIVE_QUADS; 0 turns it off)"
+            );
+        }
+        if let Some(programs) = larp_shader::emit::kills_go_on_key() {
+            tracing::info!(
+                programs,
+                "shader translation: every pixel goes on past a kill, the killed ones until the export (LARP_KILLS_GO_ON)"
             );
         }
         if larp_shader::emit::defer_pixel_discards() {
@@ -7068,6 +7089,7 @@ impl Host {
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
         let _zone = larp_tracy::zone!("copy_send");
+        let _within = crate::hitch::within(crate::hitch::What::Copies);
         if copies.is_empty() {
             return;
         }
@@ -7287,6 +7309,7 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("texture_send");
+        let _within = crate::hitch::within(crate::hitch::What::Textures);
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         self.mips_send(number);
@@ -7437,6 +7460,7 @@ impl Host {
             return;
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
+        let _within = crate::hitch::within(crate::hitch::What::Mips);
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
             texture: ID3D12Resource,
@@ -7581,6 +7605,7 @@ impl Host {
     /// copies every upload in event order, and takes it back.
     fn object_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("object_send");
+        let _within = crate::hitch::within(crate::hitch::What::Objects);
         let uploads = crate::texevents::take_objects();
         if uploads.is_empty() {
             return;
@@ -7840,6 +7865,7 @@ impl Host {
     /// `crate::shadow`'s notes on the relay).
     fn card_before(&self, runs: &[&HostList], flown: bool) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
+        let _within = crate::hitch::within(crate::hitch::What::CardCopies);
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy.
         let mut declared: Vec<(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::new();
@@ -12825,6 +12851,7 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
+                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
                 note_buffer("read-back", b, size);
             }),
             Err(e) => {
@@ -12897,6 +12924,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
                     note_buffer("upload", b, size);
                 })?,
                 data.cast(),
@@ -13436,6 +13464,15 @@ impl Meter {
                  the card about {busy:.0}% busy",
                 making = crate::pipeline::making(),
             );
+            if let Some([budget, used, _, shared]) = self::host().and_then(Host::video_memory) {
+                tracing::info!(
+                    "card memory: {} MB in use of the {} MB the system gives the game{}; {} MB of the PC's memory",
+                    used >> 20,
+                    budget >> 20,
+                    if used > budget { " (OVER: the rest is slow)" } else { "" },
+                    shared >> 20
+                );
+            }
             crate::cardzones::report();
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -14261,6 +14298,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
                     note_buffer("shared", b, size);
                 })?,
                 data.cast(),
@@ -14331,6 +14369,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
                     note_buffer("mapped in the card's memory", b, size);
                 })?,
                 data.cast(),
@@ -14397,6 +14436,7 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
+                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
                 note_buffer("unordered access", b, size);
             }),
             Err(e) => {
@@ -14439,6 +14479,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))

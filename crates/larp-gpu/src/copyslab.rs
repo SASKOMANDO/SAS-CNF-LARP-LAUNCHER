@@ -115,6 +115,7 @@ pub(crate) fn buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource>
         }
         let heap = heap?;
         crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+        crate::residency::set_heap(device, &heap, crate::residency::Priority::Critical);
         COUNT[2].fetch_add(1, Ordering::Relaxed);
         slabs.push(Slab { heap, free: BTreeMap::from([(0, bytes)]) });
     };

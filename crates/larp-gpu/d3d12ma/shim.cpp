@@ -53,6 +53,8 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = block;
+        // Targets stay on the card before textures do when its memory is full (`src/residency.rs`).
+        if (i == 1) pool.ResidencyPriority = D3D12_RESIDENCY_PRIORITY_HIGH;
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
     }
     if (FAILED(hr)) {

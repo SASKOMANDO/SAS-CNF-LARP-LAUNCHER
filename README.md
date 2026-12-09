@@ -63,7 +63,7 @@
 
 ## Installation
 
-1. Download **`SAS-CNF-LARP-LAUNCHER-1.5.zip`** from the [Releases page](../../releases/latest).
+1. Download **`SAS-CNF-LARP-LAUNCHER-1.6.zip`** from the [Releases page](../../releases/latest).
 2. Unpack it anywhere, in a folder of its own (not inside `Program Files`).
 3. Start **`sas-launcher.exe`**.
 4. First start only: press **SET GAME FOLDER** and pick the game's folder (the one with
@@ -75,7 +75,7 @@
 **NVIDIA cards:** set the shader heap once, from PowerShell started as administrator:
 
 ```powershell
-& "C:\path\to\SAS-CNF-LARP-LAUNCHER-1.5\bin\larp.exe" nv-profile --mb 2048
+& "C:\path\to\SAS-CNF-LARP-LAUNCHER-1.6\bin\larp.exe" nv-profile --mb 2048
 ```
 
 (`--mb 1024` for 8 GB cards.) `series-x.cmd` and `series-s.cmd` still start the game without the
@@ -315,6 +315,11 @@ describes it: see [LARP-AMD-README.md](LARP-AMD-README.md) and the [docs](docs/)
 - **[larp-weather-fix](https://github.com/sov87/larp-weather-fix)** by sov87 (GPL-3.0-or-later):
   the weather that moves on by itself again.
 - **[thanos-larp](https://github.com/LovelyCrybaby/thanos-larp)** (GPL-3.0): some of the performance code.
+- **[larpcity](https://github.com/larpcity/larp)** and its contributors (GPL-3.0): most of the performance code
+  of 1.6 (ambrosia-works, ExzoTikStyle, Logan, eyyun, Doffi4, biega-dev, Bud-Open, xstraok, chris, haroldrc,
+  Zeref, bobjoe400).
+- **[SousaTrashBin's larp](https://github.com/SousaTrashBin/larp)** (GPL-3.0): the AMD build that brought these
+  together and showed the way; the waking of job workers comes from **Gimzzy's LARP** by way of it.
 - **Z-ROX** (GPL-3.0-or-later): its runtime is vendored in `crates/zrox-rt` and
   `crates/zrox-layout` (see their `NOTICE` files).
 - **Portheon** (GPL-3.0-or-later): the keyboard key caps in the game's prompts.
@@ -354,7 +359,7 @@ indirmene gerek yok. İçinde şunlar var:
 
 **Kurulum**
 
-1. [Releases](../../releases/latest) sayfasından **`SAS-CNF-LARP-LAUNCHER-1.5.zip`** dosyasını indir.
+1. [Releases](../../releases/latest) sayfasından **`SAS-CNF-LARP-LAUNCHER-1.6.zip`** dosyasını indir.
 2. Zip'i kendi klasörüne aç (`Program Files`'ın içine değil).
 3. **`sas-launcher.exe`**'yi çalıştır. İlk açılışta **SET GAME FOLDER** ile oyunun klasörünü
    (`game_scarlett_master.exe`'nin olduğu yer) seç.

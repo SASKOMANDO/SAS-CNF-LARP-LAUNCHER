@@ -66,10 +66,12 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// Native SM 6.2 16-bit float (`half`) lowering where the host supports it.
+pub const NATIVE_F16: u32 = 1024;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
-pub const ALL: u32 = MODULE | FIRST;
+pub const ALL: u32 = MODULE | FIRST | NATIVE_F16;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -79,6 +81,8 @@ pub(crate) struct Usage {
     pub wave_ops: bool,
     /// A 64-bit integer, as a result or an operand.
     pub int64: bool,
+    /// Native SM 6.2 16-bit integer or half-float values (`half` or `i16`).
+    pub native_16bit: bool,
     /// A typed load of several components from a UAV.
     pub typed_uav_loads: bool,
     /// A handle from the view heap.
@@ -155,6 +159,28 @@ fn signed(bits: u32, x: u64) -> i64 {
     } else {
         x as i64
     }
+}
+
+/// Decodes IEEE-754 binary16 bits into `f32` (preserving Inf/NaN classification).
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x03FF);
+    let out = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let shift = mant.leading_zeros() - 21;
+            let e = 127 - 14 - shift;
+            let m = (mant << (shift + 13)) & 0x7F_FFFF;
+            sign | (e << 23) | m
+        }
+    } else if exp == 0x1F {
+        sign | 0x7F80_0000 | (mant << 13) | u32::from(mant != 0)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(out)
 }
 
 /// What `v` stands for after the replacements so far.
@@ -402,7 +428,7 @@ impl Module {
     }
 
     /// An integer constant's width and value (the bits of that width).
-    fn int_k(&self, v: V) -> Option<(u32, u64)> {
+    pub(crate) fn int_k(&self, v: V) -> Option<(u32, u64)> {
         let V::Const(i) = v else { return None };
         let (ty, Const::Int(x)) = &self.consts[i as usize] else {
             return None;
@@ -474,12 +500,11 @@ impl Module {
                 let (V::Const(x), V::Const(y)) = (a, b) else {
                     return None;
                 };
-                let (Const::Float(x), Const::Float(y)) =
-                    (&self.consts[x as usize].1, &self.consts[y as usize].1)
-                else {
-                    return None;
+                let (x, y) = match (&self.consts[x as usize].1, &self.consts[y as usize].1) {
+                    (Const::Float(x), Const::Float(y)) => (f32::from_bits(*x), f32::from_bits(*y)),
+                    (Const::Half(x), Const::Half(y)) => (f16_to_f32(*x), f16_to_f32(*y)),
+                    _ => return None,
                 };
-                let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
                 let unordered = x.is_nan() || y.is_nan();
                 // Bits 0-2 of a predicate: equal, greater, less; bit 3:
                 // or unordered.
@@ -582,12 +607,19 @@ impl Module {
                         }
                         let V::Const(c) = x else { return None };
                         let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
+                        let to_half = matches!(self.types[ty.0 as usize], TypeDef::Half);
                         match self.consts[c as usize].1 {
                             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
                                 Some(self.f32(bits as u32))
                             }
+                            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
+                                Some(self.f16(bits as u16))
+                            }
                             Const::Float(bits) if self.int_bits(ty) == Some(32) => {
                                 Some(self.int_const(ty, i64::from(bits as i32)))
+                            }
+                            Const::Half(bits) if self.int_bits(ty) == Some(16) => {
+                                Some(self.i16(bits))
                             }
                             _ => None,
                         }
@@ -612,6 +644,86 @@ impl Module {
                         None
                     }
                     _ => None,
+                }
+            }
+            Op::Call(f, ref args) => {
+                let (is_bin, is_tert) = {
+                    let name = self.funcs[f as usize].name.as_str();
+                    (
+                        name == "dx.op.binary.i32" && args.len() == 3,
+                        name == "dx.op.tertiary.i32" && args.len() == 4,
+                    )
+                };
+                if is_bin {
+                    let (op_v, a, b) = (args[0], args[1], args[2]);
+                    let (_, op) = self.int_k(op_v)?;
+                    if !matches!(op, 37..=40) {
+                        return None;
+                    }
+                    if a == b {
+                        return Some(a);
+                    }
+                    let (ka, kb) = (
+                        self.int_k(a).map(|k| k.1 as u32),
+                        self.int_k(b).map(|k| k.1 as u32),
+                    );
+                    if let (Some(x), Some(y)) = (ka, kb) {
+                        let r = match op {
+                            37 => (x as i32).max(y as i32) as u32,
+                            38 => (x as i32).min(y as i32) as u32,
+                            39 => x.max(y),
+                            _ => x.min(y),
+                        };
+                        return Some(self.i32(r));
+                    }
+                    let (abs, dyn_v) = match (ka, kb) {
+                        (Some(k), None) => (k, b),
+                        (None, Some(k)) => (k, a),
+                        _ => return None,
+                    };
+                    let smin = i32::MIN as u32;
+                    let smax = i32::MAX as u32;
+                    match (op, abs) {
+                        (37, k) if k == smax => Some(self.i32(smax)),
+                        (37, k) if k == smin => Some(dyn_v),
+                        (38, k) if k == smin => Some(self.i32(smin)),
+                        (38, k) if k == smax => Some(dyn_v),
+                        (39, u32::MAX) => Some(self.i32(u32::MAX)),
+                        (39, 0) => Some(dyn_v),
+                        (40, 0) => Some(self.i32(0)),
+                        (40, u32::MAX) => Some(dyn_v),
+                        _ => None,
+                    }
+                } else if is_tert {
+                    let (op_v, w, off, val) = (args[0], args[1], args[2], args[3]);
+                    let (_, op) = self.int_k(op_v)?;
+                    if !matches!(op, 51 | 52) {
+                        return None;
+                    }
+                    let (kw, ko, kv) = (
+                        self.int_k(w).map(|k| k.1 as u32),
+                        self.int_k(off).map(|k| k.1 as u32),
+                        self.int_k(val).map(|k| k.1 as u32),
+                    );
+                    if kw == Some(0) {
+                        return Some(self.i32(0));
+                    }
+                    if let (Some(wk), Some(ok), Some(v)) = (kw, ko, kv)
+                        && ok < 32
+                        && wk <= 32 - ok
+                    {
+                        let r = if wk == 32 {
+                            v
+                        } else if op == 51 {
+                            (((v << (32 - wk - ok)) as i32) >> (32 - wk)) as u32
+                        } else {
+                            (v << (32 - wk - ok)) >> (32 - wk)
+                        };
+                        return Some(self.i32(r));
+                    }
+                    None
+                } else {
+                    None
                 }
             }
             _ => None,
@@ -723,7 +835,17 @@ impl Module {
             Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
             Op::Extract(a, n) => Key::Extract(*a, *n),
-            Op::Call(f, args) => Key::Call(*f, args.clone()),
+            Op::Call(f, args) => {
+                if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3
+                    && self.int_k(args[0]).is_some_and(|(_, op)| matches!(op, 37..=40))
+                    && args[2] < args[1]
+                {
+                    Key::Call(*f, vec![args[0], args[2], args[1]])
+                } else {
+                    Key::Call(*f, args.clone())
+                }
+            }
             Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
             Op::Load(p) => Key::Load(*p),
             _ => return None,
@@ -1041,6 +1163,7 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let native16 = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         // The first field of a handle's annotation: its kind, with the UAV
         // bit; the second: the component type and count.
         let annotation = |h: V| -> Option<(i64, i64)> {
@@ -1069,7 +1192,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native_16bit |= native16(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let ot = self.type_of(v);
+                    u.int64 |= wide(ot);
+                    u.native_16bit |= native16(ot);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
@@ -1191,5 +1319,117 @@ impl Module {
                 *f = new[*f as usize];
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl Module {
+    pub(crate) fn inst_effect(&self, effects: &[Effect], v: V) -> Effect {
+        let V::Inst(i) = v else {
+            panic!("expected instruction value, got {v:?}");
+        };
+        self.class(effects, i)
+    }
+
+    pub(crate) fn call_info(&self, v: V) -> Option<(&str, Vec<V>)> {
+        let V::Inst(i) = v else { return None };
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        Some((&self.funcs[*f as usize].name, args.clone()))
+    }
+
+    pub(crate) fn int_k_val(&self, v: V) -> Option<u64> {
+        self.int_k(v).map(|k| k.1)
+    }
+
+    pub(crate) fn block_call_names(&self, block: usize) -> Vec<String> {
+        self.blocks[block]
+            .body
+            .iter()
+            .filter_map(|&i| match &self.insts[i as usize].op {
+                Op::Call(f, _) => Some(self.funcs[*f as usize].name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn cbuffer_load_rows(&self, block: usize) -> Vec<Option<u64>> {
+        self.blocks[block]
+            .body
+            .iter()
+            .filter_map(|&i| match &self.insts[i as usize].op {
+                Op::Call(f, args) if self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy") => {
+                    Some(args.get(2).and_then(|&r| self.int_k(r).map(|k| k.1)))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folds_half_i16_bitcasts_and_half_compares() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i1t = m.int(1);
+        let i16t = m.int(16);
+        let f16t = m.half();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let sink_ty = m.func_ty(void, vec![f16t, i16t, i1t, i1t, i1t]);
+        let sink = m.function("test.sink", sink_ty, None, false);
+
+        let b = m.new_block();
+        let one_i16 = m.i16(0x3C00);
+        let two_h = m.f16(0x4000);
+        let nan_h = m.f16(0x7E00);
+        let one_h = m.f16(0x3C00);
+        let sub_h = m.f16(0x0001);
+        let zero_h = m.f16(0x0000);
+        let h_from_i = m.cast(b, Cast::Bitcast, one_i16, f16t);
+        let i_from_h = m.cast(b, Cast::Bitcast, two_h, i16t);
+        let lt = m.cmp(b, pred::OLT, one_h, two_h);
+        let nan_ord = m.cmp(b, pred::ORD, nan_h, two_h);
+        let sub_gt = m.cmp(b, pred::OGT, sub_h, zero_h);
+        m.call(b, sink, vec![h_from_i, i_from_h, lt, nan_ord, sub_gt]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(FOLD | DEAD);
+        let Some(sink_call) = m.blocks[b].body.iter().copied().find(|&i| {
+            matches!(&m.insts[i as usize].op, Op::Call(_, args) if args.len() == 5)
+        }) else {
+            panic!("missing sink call");
+        };
+        let Op::Call(_, args) = &m.insts[sink_call as usize].op else {
+            unreachable!();
+        };
+        let args = args.clone();
+        assert_eq!(args[0], m.f16(0x3C00));
+        assert_eq!(args[1], m.i16(0x4000));
+        assert_eq!(args[2], m.bool(true));
+        assert_eq!(args[3], m.bool(false));
+        assert_eq!(args[4], m.bool(true));
+    }
+
+    #[test]
+    fn tracks_native_16bit_usage_and_clears_when_dead() {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let a = m.f16(0x3C00);
+        let c = m.f16(0x4000);
+        let _dead = m.bin(b, Bin::Add, a, c);
+        m.terminate(b, Term::Ret);
+
+        assert!(m.usage().native_16bit);
+        m.optimise(DEAD);
+        assert!(!m.usage().native_16bit);
     }
 }

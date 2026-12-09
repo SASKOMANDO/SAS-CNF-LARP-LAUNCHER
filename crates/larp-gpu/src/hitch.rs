@@ -28,9 +28,33 @@ pub(crate) enum What {
     Prepared,
     /// The swap chain's `Present`.
     Present,
+    /// Of a submission's preparing: copies of title memory sent.
+    Copies,
+    /// Of it: whole textures sent.
+    Textures,
+    /// Of it: streamed textures' levels sent.
+    Mips,
+    /// Of it: buffer objects' bytes sent.
+    Objects,
+    /// Of it: copies in the card's memory brought up to date.
+    CardCopies,
 }
 
-const KINDS: usize = 7;
+/// Notes the time from its making to its end ([`within`]).
+pub(crate) struct Within(What, Instant);
+
+/// The time until what this gives is let go goes into `what`.
+pub(crate) fn within(what: What) -> Within {
+    Within(what, Instant::now())
+}
+
+impl Drop for Within {
+    fn drop(&mut self) {
+        since(self.0, self.1);
+    }
+}
+
+const KINDS: usize = 12;
 const NAMES: [&str; KINDS] = [
     "waiting for pipelines",
     "making copies of buffer objects",
@@ -39,6 +63,11 @@ const NAMES: [&str; KINDS] = [
     "waiting for earlier submissions",
     "preparing submissions",
     "in Present",
+    "of preparing: copies of title memory",
+    "of preparing: whole textures",
+    "of preparing: streamed textures",
+    "of preparing: buffer objects",
+    "of preparing: copies on the card",
 ];
 
 /// Times, microseconds, the longest of them; since the last present.

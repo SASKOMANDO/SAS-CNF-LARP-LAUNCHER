@@ -17,6 +17,7 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -50,6 +51,7 @@ struct Global {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Const {
     Int(i64),
+    Half(u16),
     Float(u32),
     Undef,
     Aggregate(Vec<u32>),
@@ -96,6 +98,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -235,6 +239,9 @@ impl Module {
     pub fn int(&mut self, bits: u32) -> Ty {
         self.ty(TypeDef::Int(bits))
     }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
     pub fn float(&mut self) -> Ty {
         self.ty(TypeDef::Float)
     }
@@ -278,6 +285,10 @@ impl Module {
         let t = self.int(32);
         self.int_const(t, i64::from(v as i32))
     }
+    pub fn i16(&mut self, v: u16) -> V {
+        let t = self.int(16);
+        self.int_const(t, i64::from(v as i16))
+    }
     pub fn i8(&mut self, v: u8) -> V {
         let t = self.int(8);
         self.int_const(t, i64::from(v as i8))
@@ -285,6 +296,10 @@ impl Module {
     pub fn bool(&mut self, v: bool) -> V {
         let t = self.int(1);
         self.int_const(t, -i64::from(v))
+    }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Half(bits))
     }
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
@@ -337,6 +352,41 @@ impl Module {
             let mask = if store { self.int_value(*args.last()?) } else { None };
             Some((name, props, mask))
         })
+    }
+
+    /// True if `v` is a constant `half` other than `+0.0` or `-0.0`.
+    pub fn half_nonzero_k(&self, v: V) -> bool {
+        match v {
+            V::Const(idx) => matches!(
+                self.consts.get(idx as usize),
+                Some((_, Const::Half(bits))) if bits & 0x7FFF != 0
+            ),
+            _ => false,
+        }
+    }
+
+    /// The value of `v` if it is an integer constant or a sum of them (32
+    /// bits, wrapping), looked through at most 8 adds deep.
+    pub fn int_sum(&self, v: V) -> Option<u32> {
+        fn sum(m: &Module, v: V, depth: u32) -> Option<u32> {
+            match m.add_operands(v) {
+                Some(_) if depth == 0 => None,
+                Some((a, b)) => Some(sum(m, a, depth - 1)?.wrapping_add(sum(m, b, depth - 1)?)),
+                None => m.int_value(v).map(|x| x as u32),
+            }
+        }
+        sum(self, v, 8)
+    }
+
+    /// The operands of `v` if it is an integer add (`a + b`).
+    pub fn add_operands(&self, v: V) -> Option<(V, V)> {
+        match v {
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Bin(Bin::Add, a, b) => Some((a, b)),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).
@@ -555,6 +605,81 @@ impl Module {
             });
         }
         live
+    }
+
+    /// The blocks block `b` branches to.
+    fn successors(&self, b: usize) -> Succs {
+        successors(self.blocks[b].term)
+    }
+
+    /// `LARP_JOIN_EDGES` (on by default on Windows, `super::join_edges`): a block with no phi
+    /// and no instruction that only jumps on (the lowering gives every forward edge into a
+    /// join a block of its own, for what it computes on that edge, and most stay empty) is
+    /// left out: the block before it goes straight on and the target's phis name that block.
+    /// A loop whose exits all lead to one join then has one exit block, as DXC's code has, not
+    /// one empty block per exit, which the AMD compiler joined behind per-lane flags. Not
+    /// where the block before already reaches the target (its two sides would be one block
+    /// with two values), nor for the entry. Exact: no instruction moves. A block left out
+    /// keeps no way in, so [`Self::write`] (blocks reached from the entry) leaves it out.
+    /// Ported from cool_fox 1e316adbe.
+    pub fn skip_empty_edges(&mut self) {
+        let n = self.blocks.len();
+        let reached = {
+            let mut seen = vec![false; n];
+            let mut stack = Vec::new();
+            if n > 0 {
+                seen[0] = true;
+                stack.push(0usize);
+            }
+            while let Some(b) = stack.pop() {
+                for &s in self.successors(b).iter() {
+                    if !seen[s] {
+                        seen[s] = true;
+                        stack.push(s);
+                    }
+                }
+            }
+            seen
+        };
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for b in (0..n).filter(|&b| reached[b]) {
+            for &s in self.successors(b).iter() {
+                preds[s].push(b);
+            }
+        }
+        for t in 1..n {
+            if !reached[t] || !self.blocks[t].phis.is_empty() || !self.blocks[t].body.is_empty() {
+                continue;
+            }
+            let Some(Term::Br(target)) = self.blocks[t].term else {
+                continue;
+            };
+            let [p] = preds[t][..] else { continue };
+            if target == t || p == t || self.successors(p).contains(&target) {
+                continue;
+            }
+            let to = |x: usize| if x == t { target } else { x };
+            self.blocks[p].term = match self.blocks[p].term {
+                Some(Term::Br(x)) => Some(Term::Br(to(x))),
+                Some(Term::CondBr(c, x, y)) => Some(Term::CondBr(c, to(x), to(y))),
+                other => other,
+            };
+            for &id in &self.blocks[target].phis {
+                if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
+                    for (_, from) in incoming.iter_mut() {
+                        if *from == t {
+                            *from = p;
+                        }
+                    }
+                }
+            }
+            // (no way in: not written)
+            preds[t].clear();
+            if let Some(k) = preds[target].iter().position(|&q| q == t) {
+                preds[target][k] = p;
+            }
+            self.blocks[t].term = Some(Term::Ret);
+        }
     }
 
     /// Gives every loop one latch ([`Self::split_shared_latches`],
@@ -896,6 +1021,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -988,6 +1114,7 @@ impl Module {
             match c {
                 Const::Undef => w.record(3, &[]),
                 Const::Int(v) => w.record(4, &[signed(*v)]),
+                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
                     let r: Vec<u64> = ids.iter().map(|&i| const_id(i)).collect();
@@ -1609,5 +1736,50 @@ mod tests {
             }
             assert!(!m.write().is_empty());
         }
+    }
+
+    #[test]
+    fn empty_edge_blocks_are_left_out() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        let f = m.function("dx.op.synthetic", fty, Some(Attr::ReadNone), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let (b0, e1, b2, e2, j, e3, k) = (
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+        );
+        let (zero, one) = (m.i32(0), m.i32(1));
+        let c = m.cmp(b0, pred::EQ, zero, one);
+        m.terminate(b0, Term::CondBr(c, e1, b2));
+        m.terminate(e1, Term::Br(j));
+        let x = m.call(b2, f, vec![zero, one]);
+        m.terminate(b2, Term::Br(e2));
+        m.terminate(e2, Term::Br(j));
+        let p = m.phi(j, i32t);
+        m.set_phi(p, vec![(zero, e1), (x, e2)]);
+        // j also reaches k directly: its edge block on the other side stays
+        m.terminate(j, Term::CondBr(c, e3, k));
+        m.terminate(e3, Term::Br(k));
+        let q = m.phi(k, i32t);
+        m.set_phi(q, vec![(p, e3), (one, j)]);
+        let _ = m.call(k, f, vec![q, p]);
+        m.terminate(k, Term::Ret);
+        m.skip_empty_edges();
+        assert!(matches!(m.blocks[b0].term, Some(Term::CondBr(_, t, f)) if t == j && f == b2));
+        assert!(matches!(m.blocks[b2].term, Some(Term::Br(t)) if t == j));
+        let V::Inst(pi) = p else { unreachable!() };
+        let Op::Phi(inc) = &m.insts[pi as usize].op else { panic!() };
+        assert_eq!(inc.iter().map(|&(_, b)| b).collect::<Vec<_>>(), [b0, b2]);
+        assert!(matches!(m.blocks[j].term, Some(Term::CondBr(_, t, f)) if t == e3 && f == k));
+        assert!(matches!(m.blocks[e3].term, Some(Term::Br(t)) if t == k));
+        let _ = m.write();
     }
 }

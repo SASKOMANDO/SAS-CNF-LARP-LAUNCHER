@@ -875,6 +875,9 @@ extern "system" fn hook_weather_clock_load(save_buf: usize) -> u64 {
     let orig: extern "system" fn(usize) -> u64 =
         unsafe { std::mem::transmute(ORIG_WEATHER_CLOCK_LOAD.load(Ordering::Acquire)) };
     let ret = orig(save_buf);
+    // A freeze the save brings back is the title's, not a mod's: kept as the
+    // player's it would hold one weather (and its wet roads) for good.
+    TITLE_FROZE.store(unsafe { get::<u8>(at().g(at().w.globals.freeze_weather)) } != 0, Ordering::Release);
     PENDING_SEASON_SYNC.store(true, Ordering::Release);
     if let Ok(mut wd) = watchdog().lock() {
         wd.lock_accum_sec = 0.0;
@@ -991,8 +994,25 @@ extern "system" fn hook_update_dynamic() {
         let pers_after = get::<u8>(t.g(g.persist_after_over));
         let rel_pending = get::<u8>(t.g(g.release_pending));
         let frozen = get::<u8>(t.g(g.freeze_weather));
+        // A freeze already set at the first look (a new game, or a load
+        // before the hooks) is the title's too.
+        static LOOKED: AtomicBool = AtomicBool::new(false);
         if frozen == 0 {
             TITLE_FROZE.store(false, Ordering::Release);
+        } else if !LOOKED.load(Ordering::Acquire) {
+            TITLE_FROZE.store(true, Ordering::Release);
+        }
+        LOOKED.store(true, Ordering::Release);
+        if frozen != 0 || force_type >= 0 {
+            static SAID: AtomicU32 = AtomicU32::new(0);
+            let key = (force_type as u32) << 1 | u32::from(frozen != 0) | 0x8000_0000;
+            if SAID.swap(key, Ordering::Relaxed) != key {
+                tracing::info!(
+                    "weather: held force=#{force_type} frozen={frozen} by_title={} trainer_lock={:?}",
+                    TITLE_FROZE.load(Ordering::Acquire),
+                    larp_hle::trainer::feed::locked_weather()
+                );
+            }
         }
         let own = players_own(
             force_type,

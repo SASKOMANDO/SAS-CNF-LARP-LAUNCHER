@@ -125,8 +125,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_max_wave, host_uses_wave32, set_host_amd,
-    set_host_max_wave, set_host_rdna2,
+    bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_max_wave, host_native16, host_uses_wave32, set_host_amd,
+    set_host_max_wave, set_host_native16, set_host_rdna2,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -178,6 +178,65 @@ pub fn loop_report() -> bool {
     })
 }
 
+/// Whether this process runs under Wine (ntdll exports `wine_get_version`), as `larp-gpu`'s
+/// `host::on_wine` tells: the default of the translator switches measured on Windows only.
+fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: plain lookups in ntdll, always loaded.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
+/// A translator switch that is on by default on Windows and off under Wine (vkd3d-proton):
+/// `1` turns it on, `0` off, anything else (or unset) leaves the default.
+fn windows_switch(name: &str) -> bool {
+    match std::env::var(name).ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !on_wine(),
+    }
+}
+
+/// `LARP_LOOP_EXIT`: a loop whose back edge is a block of its own (a latch reached from one
+/// branch whose other side leaves the loop) meets its iteration limit ([`loop_limit`]) in that
+/// branch and leaves through the loop's own exit, as a loop whose branch goes straight back
+/// already does, instead of returning from the program at the latch. That return inside each
+/// loop made AMD's compiler keep the values of the whole program live through its loops
+/// (CS_Gather_Classified_19: 256 VGPRs and spills, 144 without). A lane stopped by the limit
+/// then goes on after the loop (a pixel lane is no longer discarded there). On by default on
+/// Windows (measured on an RX 7900 XT), off under Wine (never measured under vkd3d-proton);
+/// `0` / `1` say otherwise. Part of the translation: the shader cache keys on it
+/// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 6becc5fc2.
+pub fn loop_exit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| windows_switch("LARP_LOOP_EXIT"))
+}
+
+/// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module
+/// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
+/// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
+/// compiler joined behind per-lane flags (CS 8cb27ccf 144 -> 72 VGPRs, 57724872 96 -> 45).
+/// Exact: no instruction moves. On by default on Windows (measured on an RX 7900 XT), off
+/// under Wine (never measured under vkd3d-proton); `0` / `1` say otherwise. Part of the
+/// translation: the shader cache keys on it ([`crate::SWITCHES`], and its value as this host
+/// takes it). Ported from cool_fox 1e316adbe.
+pub fn join_edges() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -191,7 +250,8 @@ pub fn loop_report() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
-///   over the blocks above it.
+///   over the blocks above it, 1024 native SM 6.2 16-bit float ops where
+///   the host supports them.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -581,6 +641,38 @@ pub fn no_live_quads_key() -> Option<String> {
     no_live_quads().key(lower::host_is_amd())
 }
 
+/// `LARP_KILLS_GO_ON`: the pixel programs whose killed lanes go on with their quad
+/// ([`structure::live_quad_sources`]) that are translated with every lane going on past the
+/// kill, the killed ones until the export ([`lower::with_kills_going_on`]). Read as
+/// `LARP_NO_LIVE_QUADS` is (`0`, `all`, a list of program hashes); unset, none. It wins over
+/// `LARP_NO_LIVE_QUADS` for the programs it takes.
+///
+/// A third form beside the two of [`NoLiveQuads`]: as the first, a lane that goes on past a
+/// kill has its quad partners, so a sample past the kill has its derivatives (with the lanes
+/// leaving at the kill, the form an AMD host takes, it has not: the level of detail of a
+/// texture sampled past a kill is undefined in the pixels beside a killed one, which shows as
+/// coarse blocks around alpha-tested foliage); as the second, no lane reads the live bits of
+/// its quad (`isHelperLane`, four `QuadReadLaneAt`) and none leaves at the kill: the two
+/// things the first form does where the AMD Windows driver removed the device (#353).
+fn kills_go_on() -> &'static NoLiveQuads {
+    static ASKED: std::sync::OnceLock<NoLiveQuads> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| read_kills_go_on(std::env::var("LARP_KILLS_GO_ON").ok().as_deref()))
+}
+
+/// [`NoLiveQuads`] of a `LARP_KILLS_GO_ON` value: read as `LARP_NO_LIVE_QUADS` is, but with no
+/// default by host: unset or not readable, it takes no program on any host.
+fn read_kills_go_on(value: Option<&str>) -> NoLiveQuads {
+    match parse_no_live_quads(value) {
+        NoLiveQuads::ByHost => NoLiveQuads::None,
+        asked => asked,
+    }
+}
+
+/// `LARP_KILLS_GO_ON` as read, for the log: `all`, a list of hashes, or nothing.
+pub fn kills_go_on_key() -> Option<String> {
+    kills_go_on().key(false)
+}
+
 /// [`translate`] with every pixel program's killed lanes leaving at the kill, whatever
 /// `LARP_NO_LIVE_QUADS` says: the form [`NoLiveQuads`] picks, for tools and tests.
 pub fn translate_leaving_at_kills(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -589,6 +681,16 @@ pub fn translate_leaving_at_kills(container: &[u8]) -> Result<HostShader, Shader
     let p = crate::spill::build(&native)?;
     FELL_BACK.with(|f| f.set(None));
     structure::without_live_quads(|| translate_structured(&c, &native, &p))
+}
+
+/// [`translate`] with every lane of a pixel program going on past its kills, whatever the
+/// switches say: the form `LARP_KILLS_GO_ON` picks, for tools and tests.
+pub fn translate_going_on_past_kills(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let c = Container::parse(container)?;
+    let native = translated_program(&c)?;
+    let p = crate::spill::build(&native)?;
+    FELL_BACK.with(|f| f.set(None));
+    lower::with_kills_going_on(|| translate_structured(&c, &native, &p))
 }
 
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
@@ -602,6 +704,17 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     let h = by_hash::hash(c);
+    if kills_go_on().takes(false, h) && !structure::live_quad_sources(p).is_empty() {
+        // Every lane goes on past the kills; a program that does not translate so leaves at
+        // them, as one that does not translate in the first form does.
+        return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
+            Err(e) => {
+                FELL_BACK.with(|f| f.set(Some(e)));
+                structure::without_live_quads(|| translate_structured(c, native, p))
+            }
+            r => r,
+        };
+    }
     let takes = no_live_quads().takes(lower::host_is_amd(), h)
         || (*no_live_quads() == NoLiveQuads::ByHost && lower::host_is_amd() && learned(h));
     if takes && !structure::live_quad_sources(p).is_empty() {
@@ -1381,10 +1494,37 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod no_live_quads_tests {
-    use super::{DEFAULT_NO_LIVE_QUADS, NoLiveQuads, parse_no_live_quads};
+    use super::{DEFAULT_NO_LIVE_QUADS, NoLiveQuads, parse_no_live_quads, read_kills_go_on};
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
     const B: u64 = 0x43fc_2af1_f709_20f1;
+
+    /// `LARP_KILLS_GO_ON` has no default by host: unset, off or not readable, it takes no
+    /// program and is in no key, on an AMD host too, so a run without it is translated as
+    /// before the switch. `all` and a list take what the same words take for
+    /// `LARP_NO_LIVE_QUADS`, on any host.
+    #[test]
+    fn kills_go_on_takes_no_program_unless_it_is_asked_for() {
+        for none in [None, Some(""), Some("  "), Some("0"), Some("off"), Some("junk"), Some("c10e7d95")] {
+            let asked = read_kills_go_on(none);
+            assert_eq!(asked, NoLiveQuads::None, "{none:?}");
+            for amd in [false, true] {
+                assert!(!asked.takes(amd, A) && !asked.takes(amd, B), "{none:?} amd={amd}");
+                assert_eq!(asked.key(amd), None, "{none:?} amd={amd}");
+            }
+        }
+        for all in ["1", "all", " ALL "] {
+            let asked = read_kills_go_on(Some(all));
+            assert_eq!(asked, NoLiveQuads::All, "{all:?}");
+            assert!(asked.takes(false, A) && asked.takes(true, B), "{all:?}");
+            assert_eq!(asked.key(false).as_deref(), Some("all"), "{all:?}");
+        }
+        let asked = read_kills_go_on(Some("C10E7D95D8266D2A"));
+        assert_eq!(asked, NoLiveQuads::Named(vec![A]));
+        for amd in [false, true] {
+            assert!(asked.takes(amd, A) && !asked.takes(amd, B));
+        }
+    }
 
     #[test]
     fn unset_takes_the_default_list_on_an_amd_host_and_none_on_another() {

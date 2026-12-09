@@ -215,6 +215,7 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    pub const MIN_PRECISION: u64 = 1 << 5;
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
@@ -222,6 +223,7 @@ pub(crate) mod flags {
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    pub const NATIVE_16BIT: u64 = 1 << 23;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -330,6 +332,15 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// Byte offsets known to lie below [`CONSTANTS_REACH`] (the start of a
+    /// table's constants): adding a constant below 2^16 to one cannot wrap,
+    /// so [`Shader::op`] may bound such a sum by its base.
+    pub bounded: std::collections::HashSet<V>,
+    /// The bytes a raw view begins early by (`lower.rs` `view_shift`):
+    /// below `CONSTANTS_REACH`, so a constant below 2^16 added to one
+    /// cannot wrap. (Not [`Shader::bounded`]: a bound on the shift alone
+    /// is shared by loads far apart, which keeps it live across them.)
+    pub shifts: std::collections::HashSet<V>,
 }
 
 impl Shader {
@@ -416,6 +427,8 @@ impl Shader {
             lds: None,
             main,
             entry,
+            bounded: Default::default(),
+            shifts: Default::default(),
         }
     }
 
@@ -497,10 +510,17 @@ impl Shader {
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
-                    let last = self.m.i32(most);
-                    let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
                     let mut all = args.to_vec();
-                    all[at] = v;
+                    all[at] = if let Some((_, k)) = self.m.int_k(args[at]) {
+                        self.m.i32(k.min(u64::from(most)) as u32)
+                    } else if matches!(opcode, 139 | 140) {
+                        // Byte offsets: bounded on the base (`bound`), so loads of one
+                        // base share one clamp. (An element index wraps by other steps.)
+                        self.bound(block, args[at], most)
+                    } else {
+                        let last = self.m.i32(most);
+                        self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last])
+                    };
                     bounded = all;
                     &bounded[..]
                 } else {
@@ -519,6 +539,53 @@ impl Shader {
         let mut all = vec![self.m.i32(opcode)];
         all.extend(args);
         self.m.call(block, f, all)
+    }
+
+    /// `min(x, most)` for [`Shader::op`]'s bound (`dx.op.binary` UMin). Of
+    /// a sum `base + k` with a constant `k`, the bound is put on the base:
+    /// `min(base, CONSTANTS_REACH) + k` for a [`Shader::bounded`] or
+    /// [`Shader::shifts`] base (below that already, so the sum cannot
+    /// wrap), else `min(base, most - 64) + k` for `k` below 64 (the dwords
+    /// of one console load, which differ from the sum's bound only for a
+    /// base within 64 bytes below 2^32: the load then reads nothing where
+    /// it would read bytes past offset 0). The loads of one base then differ by
+    /// constants alone, and the host compiler merges them and takes the
+    /// constant as the instruction's offset, as the console code does,
+    /// instead of a bound per dword.
+    fn bound(&mut self, block: usize, x: V, most: u32) -> V {
+        let i32t = self.t.i32;
+        let split = self.m.add_operands(x).and_then(|(a, b)| {
+            let k = |v: V| self.m.int_sum(v);
+            match (k(a), k(b)) {
+                (_, Some(k)) => Some((a, k)),
+                (Some(k), _) => Some((b, k)),
+                _ => None,
+            }
+        });
+        // One bound per base, whatever `k`: a base known to lie below
+        // `CONSTANTS_REACH` keeps that bound (it changes nothing there, and
+        // `k` up to `most - CONSTANTS_REACH` keeps the sum within `most`);
+        // any other, 64 below `most`. (A sum between that and `most` is past
+        // every host buffer either way: the largest raw view shows
+        // `CONSTANTS_REACH` bytes.)
+        if let Some((base, k)) = split
+            && k > 0
+        {
+            let reach = CONSTANTS_REACH as u32;
+            let (last, most_k) = if self.bounded.contains(&base) || self.shifts.contains(&base) {
+                (reach, most - reach)
+            } else {
+                (most - 64, 63)
+            };
+            if k <= most_k {
+                let last = self.m.i32(last);
+                let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[base, last]);
+                let k = self.m.i32(k);
+                return self.m.bin(block, super::bitcode::Bin::Add, v, k);
+            }
+        }
+        let last = self.m.i32(most);
+        self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[x, last])
     }
 
     /// The handle of the user-data constant buffer, made in the entry block.
@@ -827,6 +894,7 @@ impl Shader {
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
+                (flags::MIN_PRECISION | flags::NATIVE_16BIT, used.native_16bit),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
@@ -836,6 +904,13 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+            if used.native_16bit {
+                self.flags |= flags::MIN_PRECISION | flags::NATIVE_16BIT;
+            }
+        } else if self.m.usage().native_16bit {
+            self.flags |= flags::MIN_PRECISION | flags::NATIVE_16BIT;
+        } else {
+            self.flags &= !(flags::MIN_PRECISION | flags::NATIVE_16BIT);
         }
         let mut resources = None;
         let mut bindings = Vec::new();
@@ -1150,6 +1225,11 @@ impl Shader {
         if kind == 0 && super::lower::defer_pixel_discards() {
             self.m.unify_pixel_discards();
         }
+        // (`LARP_JOIN_EDGES`: one exit block for a loop whose exits all lead
+        // to one join, as DXC writes them; before the latches are made one)
+        if super::join_edges() {
+            self.m.skip_empty_edges();
+        }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
@@ -1184,6 +1264,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_16BIT != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
