@@ -34,6 +34,7 @@ mod mouse_raw;
 pub mod phone;
 pub mod sas;
 mod playstation;
+mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
@@ -43,7 +44,8 @@ pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
 
-/// Installs the DualSense adaptive-trigger hook when `LARP_DS_TRIGGERS=1` is set.
+/// Installs the adaptive-trigger hook unless disabled; automatic mode activates
+/// output when a PlayStation pad connects.
 pub fn install_dualsense_triggers() {
     playstation::install_hook();
 }
@@ -869,8 +871,13 @@ impl State {
 /// keyboard either way.
 fn host() -> Box<dyn Source> {
     match sdl::start() {
-        Ok(sdl) => sdl,
+        Ok(sdl) => {
+            playstation::set_sdl_output(true);
+            playstation::start_output();
+            sdl
+        }
         Err(why) => {
+            playstation::set_sdl_output(false);
             tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
             Box::new(host::Host::default())
         }
@@ -1306,7 +1313,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
-    if playstation::enabled() {
+    if playstation::hooks_enabled() {
         playstation::set_levels(left_trigger, right_trigger);
     }
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
